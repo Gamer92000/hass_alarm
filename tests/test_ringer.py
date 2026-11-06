@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -14,11 +15,14 @@ from custom_components.voice_alarms.const import (
     CONF_ALARM_VOLUME,
     CONF_DEVICE_STOP_PAUSE,
     DOMAIN,
+    INTENT_DISMISS,
     KIND_REMINDER,
 )
 from custom_components.voice_alarms.ringer import RingSession
 from homeassistant.components.assist_satellite import DOMAIN as SAT_DOMAIN
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import intent
+from homeassistant.util import dt as dt_util
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +64,60 @@ async def test_device_stop_dismisses(
     assert device.calls == 1
     assert session.dismissed_by == "device"
     assert not session.active
+
+
+async def test_snooze_right_after_a_device_stop_snoozes_that_ring(
+    hass: HomeAssistant, satellites, manager, hass_client_no_auth: ClientSessionGenerator
+) -> None:
+    """'<wake word>, snooze': the wake word stops the ring first, the snooze still applies."""
+    client = await hass_client_no_auth()
+    _device_that_stops(hass, client, 3)
+    target = manager.target(satellites["kitchen"]["satellite"])
+    session = await manager.async_ring(target, label="Wake up", duration=120)
+    await asyncio.wait_for(session.wait_finished(), 10)
+    assert session.dismissed_by == "device"
+
+    response = await intent.async_handle(
+        hass,
+        "test",
+        INTENT_DISMISS,
+        {"snooze_minutes": {"value": 5}},
+        device_id=satellites["kitchen"]["device_id"],
+        language="en",
+    )
+    assert response.response_type == intent.IntentResponseType.ACTION_DONE
+    assert response.speech["plain"]["speech"].startswith("Snoozed the alarm 'Wake up'")
+    (snoozed,) = manager.sorted_alarms()
+    assert snoozed.name == "Wake up (snoozed)"
+
+
+@pytest.mark.parametrize(("seconds_ago", "by"), [(40, "device"), (5, "user")])
+async def test_snooze_ignores_old_or_voice_stops(
+    hass: HomeAssistant,
+    satellites,
+    manager,
+    hass_client_no_auth: ClientSessionGenerator,
+    seconds_ago: int,
+    by: str,
+) -> None:
+    client = await hass_client_no_auth()
+    _device_that_stops(hass, client, 3)
+    target = manager.target(satellites["kitchen"]["satellite"])
+    session = await manager.async_ring(target, label="Wake up", duration=120)
+    await asyncio.wait_for(session.wait_finished(), 10)
+    session.dismissed_by = by
+    session.finished_at = dt_util.utcnow() - timedelta(seconds=seconds_ago)
+
+    response = await intent.async_handle(
+        hass,
+        "test",
+        INTENT_DISMISS,
+        {"snooze_minutes": {"value": 5}},
+        device_id=satellites["kitchen"]["device_id"],
+        language="en",
+    )
+    assert response.response_type == intent.IntentResponseType.ERROR
+    assert manager.sorted_alarms() == []
 
 
 async def test_quick_device_stop_dismisses(

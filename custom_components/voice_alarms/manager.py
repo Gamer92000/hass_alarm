@@ -806,7 +806,11 @@ class AlarmManager:
         """Dismiss a session and ring again in ``minutes`` minutes."""
         if not 1 <= minutes <= MAX_SNOOZE_MINUTES:
             raise AlarmError("err_snooze_minutes")
-        if isinstance(session, DeviceRingSession) and minutes == DEFAULT_SNOOZE_MINUTES:
+        if (
+            isinstance(session, DeviceRingSession)
+            and session.active
+            and minutes == DEFAULT_SNOOZE_MINUTES
+        ):
             # The length the satellite was given (snooze_s): its own snooze.
             return await self.device.async_snooze(session)
         # Any other length, also on a satellite that rings by itself: the ring is
@@ -834,7 +838,8 @@ class AlarmManager:
         # Check before stopping the ring, so a failing snooze leaves it ringing.
         self._validate(alarm, dt_util.utcnow())
         if isinstance(session, DeviceRingSession):
-            await self.device.async_dismiss(session, by="snooze")
+            if session.active:
+                await self.device.async_dismiss(session, by="snooze")
         else:
             session.dismiss(by="snooze")
         return await self.async_add_alarm(alarm)

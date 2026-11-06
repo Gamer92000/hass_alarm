@@ -114,6 +114,9 @@ TARGET_ENTITY_SUFFIXES: Final = {
     "_dismiss": Platform.BUTTON,
     "_test": Platform.BUTTON,
 }
+# A snooze this soon after a stop on the device snoozes that ring: the stop was the wake
+# word of the same request.
+SNOOZE_AFTER_DEVICE_STOP_SECONDS: Final = 30
 
 # Dispatcher signals
 SIGNAL_ALARMS_UPDATED: Final = f"{DOMAIN}_alarms_updated"

@@ -24,6 +24,7 @@ from custom_components.voice_alarms.const import (
     CONF_RAMP_START,
     DEVICE_STORAGE_KEY,
     DOMAIN,
+    INTENT_DISMISS,
     STORAGE_KEY,
 )
 from custom_components.voice_alarms.device import REVISION_EPOCH, DeviceRingSession
@@ -32,6 +33,7 @@ from homeassistant.components.assist_satellite import DOMAIN as SAT_DOMAIN
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import intent
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -640,6 +642,31 @@ async def test_snooze_for_other_minutes_adds_a_synced_alarm(
     assert held.device.entries()[snoozed]["time"] == "10:10"
     assert held.device.entries()[snoozed]["date"] == "2026-09-07"
     assert held.manager.device.holds(held.manager.alarms[snoozed])
+
+
+@pytest.mark.parametrize("minutes", [9, 5])
+async def test_snooze_after_the_devices_ring_ended_adds_an_alarm(
+    hass: HomeAssistant, held, freezer, satellites, minutes: int
+) -> None:
+    """The wake word of the request stopped the ring: the device has nothing left to snooze."""
+    await _ringing_on_device(hass, held, freezer)
+    held.device.report(ringing=None)
+    await hass.async_block_till_done()
+    assert held.manager.recently_finished(timedelta(minutes=1))[0].dismissed_by == "device"
+
+    response = await intent.async_handle(
+        hass,
+        "test",
+        INTENT_DISMISS,
+        {"snooze_minutes": {"value": minutes}},
+        device_id=satellites["kitchen"]["device_id"],
+        language="en",
+    )
+    await hass.async_block_till_done()
+    assert response.response_type == intent.IntentResponseType.ACTION_DONE
+    (snoozed,) = [a for a in held.manager.sorted_alarms() if a.name == "Work (snoozed)"]
+    assert snoozed.time == time(10, 5 + minutes)
+    assert not {"snooze", "dismiss"} & set(held.device.calls)
 
 
 async def test_device_comes_later(
