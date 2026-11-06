@@ -32,7 +32,8 @@ supported.
   30 seconds (both configurable).
 - Built-in bell sound; any URL or `media-source://` file can be used instead, globally or
   per alarm.
-- Reminders are spoken (text-to-speech) instead of ringing, repeated a few times.
+- Reminders are spoken (text-to-speech) instead of ringing, repeated a few times, or
+  optionally spoken and then rung like an alarm until stopped.
 - Missed alarms (e.g. Home Assistant restarted at alarm time) still ring within a grace period.
   An alarm whose satellite is offline (unavailable in Home Assistant, and its media player too)
   waits for it within that period. Satellites that do not report being offline, such as
@@ -150,6 +151,7 @@ interrupted by anything that is due.
 | Satellite volume while ringing | *(empty)* | If set, the satellite media player is set to this volume during the alarm and restored afterwards. |
 | Alarm sound | built-in | http(s) URL, `/local/...` path or `media-source://media_source/local/file.mp3` (also for the per-alarm sound; downloads for ffmpeg are capped at 20 MB). Can be overridden per alarm. |
 | Reminder repeats / pause | 3 × 60 s | How often and how spaced a reminder is spoken. |
+| Ring like an alarm between reminder repeats | off | The reminder is spoken, then rings like an alarm, spoken again every *pause*, for the ring duration. Between the words the satellite is playing, so the wake word or the button stops it there, as they stop an alarm; *repeats* is not used. |
 | Missed alarm grace | 600 s | An alarm that was missed by less than this (restart, downtime, satellite offline) still rings. With 0, only alarms on time ring. |
 | Resume ringing after device stop | 0 s | 0 = a stop on the device dismisses the alarm; otherwise the alarm pauses that many seconds and rings again. |
 | Time without morning or evening | off | Off: "at 8" is 08:00. On: a time from 1 to 12 o'clock said without morning, evening, am or pm ("at 8", "at 10:30", "um 8 Uhr", "às 7h30") rings at whichever of the morning and the evening time comes first, so "wake me at 8" said at 10:00 rings at 20:00. A day ("tomorrow at 8") or repeat days keep the morning, and so does a time with a leading zero ("08:00"). The same holds for moving an alarm to a new time, and "my alarm at 8" finds the alarm at 08:00 and the one at 20:00. |

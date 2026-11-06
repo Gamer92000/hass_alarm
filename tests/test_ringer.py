@@ -13,6 +13,8 @@ from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 from custom_components.voice_alarms.const import (
     CONF_ALARM_VOLUME,
     CONF_DEVICE_STOP_PAUSE,
+    CONF_REMINDER_INTERVAL,
+    CONF_REMINDER_RINGS,
     DOMAIN,
     KIND_REMINDER,
 )
@@ -295,3 +297,76 @@ async def test_volume_set_and_restored(
     await session.wait_finished()
     assert len(volume_calls) == 2
     assert volume_calls[1].data["volume_level"] == 0.4  # restored
+
+
+async def _manager_with_options(hass: HomeAssistant, options: dict):
+    from custom_components.voice_alarms import get_manager  # noqa: PLC0415
+    from homeassistant.setup import async_setup_component  # noqa: PLC0415
+
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, DOMAIN, {})
+    await hass.async_block_till_done()
+    return get_manager(hass)
+
+
+def _speaking_device(
+    hass: HomeAssistant, client, chunks_before_stop: int | None
+) -> SimpleNamespace:
+    """Fake satellite that speaks messages and plays streams, stopping one after a few chunks."""
+    state = SimpleNamespace(spoken=[], streams=0)
+
+    async def announce(call: ServiceCall) -> None:
+        if "message" in call.data:
+            state.spoken.append(call.data["message"])
+            await asyncio.sleep(0.05)
+            return
+        state.streams += 1
+        match = re.search(r"(/api/voice_alarms/stream/[^/]+\.flac)", call.data["media_id"])
+        async with client.get(match.group(1)) as resp:
+            count = 0
+            async for _chunk in resp.content.iter_chunked(4096):
+                count += 1
+                if chunks_before_stop is not None and count >= chunks_before_stop:
+                    break
+        await asyncio.sleep(0.1)
+
+    hass.services.async_register(SAT_DOMAIN, "announce", announce)
+    return state
+
+
+async def test_ringing_reminder_stops_on_the_device(
+    hass: HomeAssistant, satellites, hass_client_no_auth: ClientSessionGenerator
+) -> None:
+    """With reminder_rings, the wake word or the button during the ring stops the reminder."""
+    manager = await _manager_with_options(hass, {CONF_REMINDER_RINGS: True})
+    client = await hass_client_no_auth()
+    device = _speaking_device(hass, client, 3)
+    target = manager.target(satellites["kitchen"]["satellite"])
+    session = await manager.async_ring(
+        target, kind=KIND_REMINDER, message="Take out the trash", label="Trash", duration=120
+    )
+    await asyncio.wait_for(session.wait_finished(), 10)
+    assert device.spoken == ["Reminder: Take out the trash"]
+    assert device.streams == 1
+    assert session.dismissed_by == "device"
+
+
+async def test_ringing_reminder_repeats_its_text_until_the_ring_ends(
+    hass: HomeAssistant, satellites, hass_client_no_auth: ClientSessionGenerator
+) -> None:
+    manager = await _manager_with_options(
+        hass, {CONF_REMINDER_RINGS: True, CONF_REMINDER_INTERVAL: 1}
+    )
+    client = await hass_client_no_auth()
+    device = _speaking_device(hass, client, None)
+    target = manager.target(satellites["kitchen"]["satellite"])
+    session = await manager.async_ring(
+        target, kind=KIND_REMINDER, message="Take out the trash", label="Trash", duration=4
+    )
+    await asyncio.wait_for(session.wait_finished(), 15)
+    assert session.dismissed_by is None
+    assert len(device.spoken) >= 2
+    assert set(device.spoken) == {"Reminder: Take out the trash"}
+    assert device.streams >= 2

@@ -84,6 +84,7 @@ class RingConfig:
     volume: float | None  # 0..1 or None to leave the media player alone
     reminder_repeats: int
     reminder_interval: int
+    reminder_rings: bool
     device_stop_pause: int
     ffmpeg_binary: str | None
 
@@ -340,11 +341,16 @@ class RingSession:
         except HomeAssistantError as err:
             _LOGGER.debug("Could not stop %s: %s", player, err)
 
-    async def _run_alarm(self) -> None:
-        elapsed = 0.0
+    async def _run_alarm(self, start: float = 0.0, until: float | None = None) -> float:
+        """Ring from ``start`` to ``until`` seconds into the session (its whole duration).
+
+        Returns how far it got: short of ``until`` when dismissed or giving up.
+        """
+        end = self.config.duration if until is None else until
+        elapsed = start
         failures = 0
         while not self.dismissed:
-            remaining = self.config.duration - elapsed
+            remaining = end - elapsed
             if remaining < 1.0:
                 break
             if self._use_raw:
@@ -451,8 +457,12 @@ class RingSession:
                 break
             self.state = STATE_RINGING
             self.manager.session_changed(self)
+        return elapsed
 
     async def _run_reminder(self) -> None:
+        if self.config.reminder_rings:
+            await self._ring_reminder()
+            return
         repeats = max(1, self.config.reminder_repeats)
         attempt = 0
         while attempt < repeats or self._reminder_added:
@@ -463,31 +473,53 @@ class RingSession:
                 self._reminder_added = False
                 attempt = 0
             attempt += 1
-            # Read on every repeat: reminders that joined add to the message.
-            language = self._spoken_language()
-            text = self.message or " & ".join(a.label_in(language) for a in self.alarms)
-            spoken = tr(language, "spoken_reminder", text=text or self.label)
-            try:
-                if not self._via_player:
-                    started = time.monotonic()
-                    await self.hass.services.async_call(
-                        ASSIST_SATELLITE_DOMAIN,
-                        "announce",
-                        {
-                            ATTR_ENTITY_ID: self.target.entity_id,
-                            "message": spoken,
-                            "preannounce": True,
-                        },
-                        blocking=True,
-                        context=self.context,
-                    )
-                    played = time.monotonic() - started
-                if self._via_player or self._refused(played, ANNOUNCE_REFUSED_SECONDS):
-                    await self._play_on_player(await self._speech_url(spoken))
-            except HomeAssistantError as err:
-                _LOGGER.warning("Speaking reminder on %s failed: %s", self.target.entity_id, err)
+            await self._speak(self._spoken_reminder())
             if attempt < repeats or self._reminder_added:
                 await self._sleep(self.config.reminder_interval)
+
+    def _spoken_reminder(self) -> str:
+        # Read on every repeat: reminders that joined add to the message.
+        language = self._spoken_language()
+        text = self.message or " & ".join(a.label_in(language) for a in self.alarms)
+        return tr(language, "spoken_reminder", text=text or self.label)
+
+    async def _ring_reminder(self) -> None:
+        """Speak the reminder, then ring like an alarm, speaking it again every interval.
+
+        Between the words the satellite is playing, so the wake word or the button stops
+        the reminder on the device, as they stop an alarm.
+        """
+        elapsed = 0.0
+        while not self.dismissed and self.config.duration - elapsed >= 1.0:
+            started = time.monotonic()
+            await self._speak(self._spoken_reminder())
+            elapsed += time.monotonic() - started
+            window = min(self.config.duration, elapsed + self.config.reminder_interval)
+            elapsed = await self._run_alarm(start=elapsed, until=window)
+            if self.gave_up:
+                break
+
+    async def _speak(self, spoken: str) -> None:
+        """Speak through the satellite, or its media player when it refuses announcements."""
+        try:
+            if not self._via_player:
+                started = time.monotonic()
+                await self.hass.services.async_call(
+                    ASSIST_SATELLITE_DOMAIN,
+                    "announce",
+                    {
+                        ATTR_ENTITY_ID: self.target.entity_id,
+                        "message": spoken,
+                        "preannounce": True,
+                    },
+                    blocking=True,
+                    context=self.context,
+                )
+                played = time.monotonic() - started
+            if self._via_player or self._refused(played, ANNOUNCE_REFUSED_SECONDS):
+                await self._play_on_player(await self._speech_url(spoken))
+        except HomeAssistantError as err:
+            _LOGGER.warning("Speaking reminder on %s failed: %s", self.target.entity_id, err)
 
     # ------------------------------------------------------------------ audio
 

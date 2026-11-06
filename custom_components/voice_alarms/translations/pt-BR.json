@@ -12,6 +12,7 @@
           "default_sound": "Som do alarme (URL ou id de media-source, vazio = som embutido)",
           "reminder_repeats": "Quantas vezes um lembrete é falado",
           "reminder_interval": "Pausa entre as repetições de um lembrete",
+          "reminder_rings": "Tocar como alarme entre as repetições de um lembrete, até ser parado",
           "missed_grace": "Tocar mesmo assim um alarme perdido há no máximo",
           "device_stop_pause": "Quando o alarme é parado no próprio dispositivo, voltar a tocar depois de (0 = considerar desligado)",
           "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite"
@@ -39,6 +40,7 @@
           "default_sound": "Som do alarme (URL ou id de media-source, vazio = som embutido)",
           "reminder_repeats": "Quantas vezes um lembrete é falado",
           "reminder_interval": "Pausa entre as repetições de um lembrete",
+          "reminder_rings": "Tocar como alarme entre as repetições de um lembrete, até ser parado",
           "missed_grace": "Tocar mesmo assim um alarme perdido há no máximo",
           "device_stop_pause": "Quando o alarme é parado no próprio dispositivo, voltar a tocar depois de (0 = considerar desligado)",
           "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite"

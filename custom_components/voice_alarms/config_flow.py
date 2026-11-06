@@ -32,6 +32,7 @@ from .const import (
     CONF_RAMP_START,
     CONF_REMINDER_INTERVAL,
     CONF_REMINDER_REPEATS,
+    CONF_REMINDER_RINGS,
     CONF_TWELVE_HOUR,
     DEFAULT_DEVICE_STOP_PAUSE,
     DEFAULT_DURATION,
@@ -40,6 +41,7 @@ from .const import (
     DEFAULT_RAMP_START,
     DEFAULT_REMINDER_INTERVAL,
     DEFAULT_REMINDER_REPEATS,
+    DEFAULT_REMINDER_RINGS,
     DEFAULT_TWELVE_HOUR,
     DOMAIN,
 )
@@ -70,6 +72,7 @@ OPTIONS_SCHEMA = vol.Schema(
         vol.Optional(CONF_REMINDER_INTERVAL, default=DEFAULT_REMINDER_INTERVAL): _number(
             5, 900, 5, "s"
         ),
+        vol.Optional(CONF_REMINDER_RINGS, default=DEFAULT_REMINDER_RINGS): BooleanSelector(),
         vol.Optional(CONF_MISSED_GRACE, default=DEFAULT_MISSED_GRACE): _number(0, 3600, 10, "s"),
         vol.Optional(CONF_DEVICE_STOP_PAUSE, default=DEFAULT_DEVICE_STOP_PAUSE): _number(
             0, 900, 5, "s"
