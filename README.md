@@ -32,7 +32,8 @@ supported.
   30 seconds (both configurable).
 - Built-in bell sound; any URL or `media-source://` file can be used instead, globally or
   per alarm.
-- Reminders are spoken (text-to-speech) instead of ringing, repeated a few times.
+- Reminders are spoken (text-to-speech) instead of ringing, repeated a few times, or
+  optionally spoken and then rung like an alarm until stopped.
 - Satellites that can keep alarms (ESPHome satellites with the
   [voice_alarms component](https://github.com/Nt-f/esphome-voice-alarms)) get their alarms and
   ring them on their own clock, also when Home Assistant or the network is down (an option, off
@@ -208,6 +209,7 @@ The protocol between the integration and the satellite is in
 | Satellite volume while ringing | *(empty)* | If set, the satellite media player is set to this volume during the alarm and restored afterwards. |
 | Alarm sound | built-in | http(s) URL, `/local/...` path or `media-source://media_source/local/file.mp3` (also for the per-alarm sound; downloads for ffmpeg are capped at 20 MB). Can be overridden per alarm. |
 | Reminder repeats / pause | 3 × 60 s | How often and how spaced a reminder is spoken. |
+| Ring like an alarm between reminder repeats | off | The reminder is spoken, then rings like an alarm, spoken again every *pause*, for the ring duration. Between the words the satellite is playing, so the wake word or the button stops it there, as they stop an alarm; *repeats* is not used. |
 | Missed alarm grace | 600 s | An alarm that was missed by less than this (restart, downtime, satellite offline) still rings. With 0, only alarms on time ring. |
 | Resume ringing after device stop | 0 s | 0 = a stop on the device dismisses the alarm; otherwise the alarm pauses that many seconds and rings again. |
 | Satellites that can keep alarms ring them themselves | off | See [Alarms kept on the satellite](#alarms-kept-on-the-satellite). Off: Home Assistant rings every alarm. |
