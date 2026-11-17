@@ -169,6 +169,10 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
             "An alarm either repeats on weekdays or rings once on a date, not both. Drop "
             "the date; a repeating alarm starts with its next occurrence."
         ),
+        "err_no_time": "Give a time, or in how many minutes it should ring.",
+        "err_minutes_alone": (
+            "A ring in a number of minutes from now takes no time, date or weekdays."
+        ),
         "created": "Created {alarm}.",
         "repeats_once": "once",
         "scope_on": " on {names}",
@@ -327,6 +331,10 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
             "Datum, nicht beides. Lass das Datum weg; ein wiederkehrender Wecker beginnt mit "
             "seinem nächsten Termin."
         ),
+        "err_no_time": "Gib eine Uhrzeit an oder in wie vielen Minuten es klingeln soll.",
+        "err_minutes_alone": (
+            "Ein Wecker in einigen Minuten braucht keine Uhrzeit, kein Datum und keine Wochentage."
+        ),
         "created": "Erstellt: {alarm}.",
         "repeats_once": "einmalig",
         "scope_on": " auf {names}",
@@ -482,6 +490,10 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "err_date_and_weekdays": (
             "Um alarme se repete em dias da semana ou toca uma vez numa data, não as duas "
             "coisas. Tire a data; um alarme recorrente começa na próxima ocorrência."
+        ),
+        "err_no_time": "Diga um horário ou daqui a quantos minutos deve tocar.",
+        "err_minutes_alone": (
+            "Um alarme daqui a alguns minutos não leva horário, data nem dias da semana."
         ),
         "created": "Criado: {alarm}.",
         "repeats_once": "uma vez",

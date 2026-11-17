@@ -37,7 +37,9 @@ from .models import (
     Alarm,
     ParseError,
     both_halves,
+    minutes_from_now,
     parse_date,
+    parse_minutes,
     parse_time,
     parse_twelve_hour,
     parse_weekdays,
@@ -114,14 +116,6 @@ class IntentFailed(LocalizedError):
 
 class NothingRinging(IntentFailed):
     """Nothing to stop: a local sentence ('stop the alarm') is better left to the LLM."""
-
-
-def _minutes(value: Any) -> int:
-    """A minutes slot as a number; a local sentence may catch it as words ('ten')."""
-    try:
-        return int(value)
-    except (TypeError, ValueError) as err:
-        raise ParseError("err_minutes_invalid", text=str(value)) from err
 
 
 class _VoiceAlarmIntent(intent.IntentHandler):
@@ -341,14 +335,20 @@ class SetAlarmIntent(_VoiceAlarmIntent):
     intent_type = INTENT_SET
     description = (
         "Create an alarm or a spoken reminder on a voice satellite. Examples: 'wake me at 7', "
-        "'set an alarm for 6:30 on weekdays', 'remind me at 17:00 to call mom'. The alarm is "
+        "'set an alarm for 6:30 on weekdays', 'remind me at 17:00 to call mom', 'remind me "
+        "to check the oven in 20 minutes'. Give either a time or in_minutes. The alarm is "
         "one-time unless weekdays are given. Give a message to create a reminder that is spoken "
         "aloud instead of an alarm sound. Rings on the satellite the user is talking to unless "
         "a target is named. The response says exactly what was created; repeat it to the user."
     )
     twelve_hour_help = {"time": TIME_HELP_TWELVE_HOUR}
     slots = {
-        vol.Required("time", description=TIME_HELP): cv.string,
+        vol.Optional("time", description=TIME_HELP): cv.string,
+        vol.Optional(
+            "in_minutes",
+            description="Instead of a time: ring this many minutes from now ('in 20 minutes' "
+            "is 20, 'in 2 hours' is 120). Leave out time, date and weekdays.",
+        ): vol.Coerce(int),
         vol.Optional("date", description=DATE_HELP): cv.string,
         vol.Optional("weekdays", description=WEEKDAYS_HELP): vol.Any(cv.string, [cv.string]),
         vol.Optional(
@@ -369,15 +369,24 @@ class SetAlarmIntent(_VoiceAlarmIntent):
         now = dt_util.utcnow()
         lang = self._lang(intent_obj)
         time_text = self._slot(intent_obj, "time")
-        at = parse_time(time_text)
+        in_minutes = self._slot(intent_obj, "in_minutes")
         weekdays = parse_weekdays(self._slot(intent_obj, "weekdays"))
         date_text = self._slot(intent_obj, "date")
         if weekdays and date_text:
             raise IntentFailed("err_date_and_weekdays")
-        on_date = parse_date(date_text, now) if date_text else None
-        # 'Wake me at 8' means whichever 8 comes next, as long as no day pins it down.
-        if not weekdays and on_date is None and (halves := self._said_halves(time_text)):
-            at = sooner_half_day(halves[0], now)
+        if in_minutes is not None:
+            if time_text or date_text or weekdays:
+                raise IntentFailed("err_minutes_alone")
+            ring_at = minutes_from_now(parse_minutes(in_minutes), now)
+            at, on_date = ring_at.time(), ring_at.date()
+        elif time_text is None:
+            raise IntentFailed("err_no_time")
+        else:
+            at = parse_time(time_text)
+            on_date = parse_date(date_text, now) if date_text else None
+            # 'Wake me at 8' means whichever 8 comes next, as long as no day pins it down.
+            if not weekdays and on_date is None and (halves := self._said_halves(time_text)):
+                at = sooner_half_day(halves[0], now)
         target = self._resolve_target(intent_obj, self._slot(intent_obj, "target"))
         message = self._slot(intent_obj, "message")
         duration_minutes = self._slot(intent_obj, "duration_minutes")
@@ -389,7 +398,7 @@ class SetAlarmIntent(_VoiceAlarmIntent):
             name=self._slot(intent_obj, "name"),
             message=message,
             kind=KIND_REMINDER if message else KIND_ALARM,
-            duration=_minutes(duration_minutes) * 60 if duration_minutes else None,
+            duration=parse_minutes(duration_minutes) * 60 if duration_minutes else None,
         )
         alarm = await self.manager.async_add_alarm(alarm)
         nxt = alarm.next_pending(dt_util.utcnow())
@@ -910,7 +919,7 @@ class UpdateAlarmIntent(_VoiceAlarmIntent):
             changes["enabled"] = bool(enabled)
             described.append(tr(lang, "change_enabled" if enabled else "change_disabled"))
         if duration_minutes := self._slot(intent_obj, "duration_minutes"):
-            changes["duration"] = _minutes(duration_minutes) * 60
+            changes["duration"] = parse_minutes(duration_minutes) * 60
             described.append(
                 tr(lang, "change_duration", duration=format_duration(changes["duration"], lang))
             )
@@ -1038,7 +1047,7 @@ class DismissIntent(_VoiceAlarmIntent):
             raise NothingRinging("err_nothing_ringing")
 
         if snooze:
-            snooze = _minutes(snooze)
+            snooze = parse_minutes(snooze)
             created = [await self.manager.async_snooze(s, snooze) for s in sessions]
             parts = []
             for session, alarm in zip(sessions, created, strict=True):

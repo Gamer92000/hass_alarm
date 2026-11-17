@@ -247,6 +247,27 @@ def sooner_half_day(at: time, now: datetime) -> time:
     return next((candidate for candidate in candidates if candidate > local), candidates[0])
 
 
+def parse_minutes(value: Any) -> int:
+    """Parse a positive whole number of minutes (sentence range lists hand over floats)."""
+    if isinstance(value, bool):
+        raise ParseError("err_minutes_invalid", text=value)
+    try:
+        minutes = float(str(value).strip())
+    except ValueError as err:
+        raise ParseError("err_minutes_invalid", text=value) from err
+    if minutes < 1 or not minutes.is_integer():
+        raise ParseError("err_minutes_invalid", text=value)
+    return int(minutes)
+
+
+def minutes_from_now(minutes: int, now: datetime) -> datetime:
+    """The local time ``minutes`` from ``now``, rounded up to the minute alarms ring on."""
+    at = now + timedelta(minutes=minutes)
+    if at.second or at.microsecond:
+        at = at.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return at.astimezone(dt_util.get_default_time_zone())
+
+
 def parse_weekdays(value: Any) -> list[int]:
     """Parse weekdays from a list or string of codes, names, ints or group words."""
     if value is None:
