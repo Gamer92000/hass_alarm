@@ -31,6 +31,7 @@ from .const import (
     ATTR_TIME,
     ATTR_UNDO,
     ATTR_WEEKDAYS,
+    DEFAULT_SNOOZE_MINUTES,
     DEFAULT_TEST_DURATION,
     DOMAIN,
     KIND_ALARM,
@@ -101,7 +102,7 @@ DISMISS_SCHEMA = vol.Schema({vol.Optional(ATTR_TARGET): _TARGET})
 SNOOZE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_TARGET): _TARGET,
-        vol.Optional(ATTR_MINUTES, default=9): vol.All(
+        vol.Optional(ATTR_MINUTES, default=DEFAULT_SNOOZE_MINUTES): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=MAX_SNOOZE_MINUTES)
         ),
     }

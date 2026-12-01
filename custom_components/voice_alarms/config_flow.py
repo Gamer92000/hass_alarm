@@ -25,6 +25,7 @@ from .const import (
     CONF_ALARM_VOLUME,
     CONF_DEFAULT_DURATION,
     CONF_DEFAULT_SOUND,
+    CONF_DEVICE_ALARMS,
     CONF_DEVICE_STOP_PAUSE,
     CONF_MISSED_GRACE,
     CONF_RAMP_CURVE,
@@ -33,6 +34,7 @@ from .const import (
     CONF_REMINDER_INTERVAL,
     CONF_REMINDER_REPEATS,
     CONF_TWELVE_HOUR,
+    DEFAULT_DEVICE_ALARMS,
     DEFAULT_DEVICE_STOP_PAUSE,
     DEFAULT_DURATION,
     DEFAULT_MISSED_GRACE,
@@ -75,6 +77,7 @@ OPTIONS_SCHEMA = vol.Schema(
             0, 900, 5, "s"
         ),
         vol.Optional(CONF_TWELVE_HOUR, default=DEFAULT_TWELVE_HOUR): BooleanSelector(),
+        vol.Optional(CONF_DEVICE_ALARMS, default=DEFAULT_DEVICE_ALARMS): BooleanSelector(),
     }
 )
 
