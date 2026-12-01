@@ -33,6 +33,9 @@ supported.
 - Built-in bell sound; any URL or `media-source://` file can be used instead, globally or
   per alarm.
 - Reminders are spoken (text-to-speech) instead of ringing, repeated a few times.
+- Satellites that can keep alarms (ESPHome satellites with the
+  [voice_alarms component](https://github.com/Nt-f/esphome-voice-alarms)) get their alarms and
+  ring them on their own clock, also when Home Assistant or the network is down.
 - Missed alarms (e.g. Home Assistant restarted at alarm time) still ring within a grace period.
   An alarm whose satellite is offline (unavailable in Home Assistant, and its media player too)
   waits for it within that period. Satellites that do not report being offline, such as
@@ -119,7 +122,9 @@ announcement on the device itself. By default the integration treats that as dis
 the alarm. If you prefer "silence for a moment, then ring again unless dismissed", set
 *resume ringing after* in the options to a number of seconds. Playback that ends within
 1.5 s of the satellite fetching the sound counts as a playback error, not a stop, and the
-alarm rings again 5 s later.
+alarm rings again 5 s later. On a satellite that rings its alarms itself (below), the stop is
+the satellite's: a short press of Voice PE's button snoozes, a long press or the stop word
+dismisses.
 
 ## How ringing works
 
@@ -139,6 +144,48 @@ rings is spoken once the alarm is over; an alarm due while a reminder is spoken 
 and the reminder is repeated after it. A test ring never interrupts anything and is
 interrupted by anything that is due.
 
+## Alarms kept on the satellite
+
+A satellite that can keep alarms rings them itself, on its own clock: an alarm rings even when
+Home Assistant or the network is down at alarm time. ESPHome satellites (Home Assistant Voice
+PE and others) can, with the external component
+[esphome-voice-alarms](https://github.com/Nt-f/esphome-voice-alarms) in their firmware; so can
+Amazon Echos running hassmic. Nothing needs to be set up in Home Assistant: the integration
+recognises such a satellite by the component's *Voice Alarms* text sensor and action.
+
+- Whenever its alarms change, at startup, and when the satellite reconnects or lost its list,
+  Home Assistant sends the satellite its whole list of alarms: time, weekdays or date, enabled,
+  name, skip of the next ring, ring duration, ramp time and start level, and the satellite
+  volume while ringing.
+- An alarm the satellite has taken is not announced by Home Assistant. Until it has taken it
+  (offline, refused, older firmware) Home Assistant rings it as usual. If the satellite is
+  off at alarm time, Home Assistant does not ring it either; the satellite reports the alarm
+  as missed when it is back (in the log), and a one-time alarm then goes.
+- A one-time alarm is removed once its ring on the satellite is over (dismissed, snoozed and
+  over, or stopped by its time), not when it starts.
+- The *Ringing* binary sensor shows the satellite's own ring, and the *Dismiss* button, the
+  `dismiss` and `snooze` services and voice ("stop", "snooze") act on it. A snooze of 9
+  minutes is the satellite's own; any other length stops the ring and adds a one-time alarm
+  at that time, which the satellite gets in its list.
+- The option *Satellites that can keep alarms ring them themselves* (on by default) turns this
+  off: then Home Assistant rings every alarm itself, and the satellites' lists are emptied.
+
+Limits:
+
+- Reminders stay with Home Assistant: they are spoken, which the satellite cannot do on its own.
+- The satellite rings its own sound with its own ramp shape (Voice PE: linear in dB). The ramp
+  time and start level travel; the ramp curve and a custom alarm sound do not.
+- *Resume ringing after device stop* does not apply: a stop on the satellite ends its ring.
+- A satellite without a battery-backed clock knows no time after a power cut until Home
+  Assistant or a time server answers. It rings nothing before that; an alarm whose time passed
+  meanwhile rings if the clock is set within 10 minutes, else it is reported missed.
+- The satellite rings by its own time zone; give it Home Assistant's (ESPHome:
+  `time: platform: homeassistant`).
+- At most 32 alarms per satellite (and 8 KB); Home Assistant rings any further ones.
+
+The protocol between the integration and the satellite is in
+[docs/device-alarms.md](docs/device-alarms.md).
+
 ## Options
 
 | Option | Default | Meaning |
@@ -152,6 +199,7 @@ interrupted by anything that is due.
 | Reminder repeats / pause | 3 × 60 s | How often and how spaced a reminder is spoken. |
 | Missed alarm grace | 600 s | An alarm that was missed by less than this (restart, downtime, satellite offline) still rings. With 0, only alarms on time ring. |
 | Resume ringing after device stop | 0 s | 0 = a stop on the device dismisses the alarm; otherwise the alarm pauses that many seconds and rings again. |
+| Satellites that can keep alarms ring them themselves | on | See [Alarms kept on the satellite](#alarms-kept-on-the-satellite). Off: Home Assistant rings every alarm. |
 | Time without morning or evening | off | Off: "at 8" is 08:00. On: a time from 1 to 12 o'clock said without morning, evening, am or pm ("at 8", "at 10:30", "um 8 Uhr", "às 7h30") rings at whichever of the morning and the evening time comes first, so "wake me at 8" said at 10:00 rings at 20:00. A day ("tomorrow at 8") or repeat days keep the morning, and so does a time with a leading zero ("08:00"). The same holds for moving an alarm to a new time, and "my alarm at 8" finds the alarm at 08:00 and the one at 20:00. |
 
 ## Services
