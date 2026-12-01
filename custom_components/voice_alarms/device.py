@@ -287,7 +287,9 @@ class DeviceAlarms:
         self._devices: dict[str, HoldingDevice] = {}  # by satellite entity id
         self._reports: dict[str, DeviceReport | None] = {}  # by device id
         self._sent: dict[str, str] = {}  # by device id: the list last applied by a sync
-        self._failed: set[str] = set()  # device ids whose last sync did not go out
+        # By device id: the list whose sync did not go out. Sent again when it changes or
+        # the device reconnects, not at every check (a call to a device that is off fails).
+        self._failed: dict[str, str] = {}
         self._errors: dict[str, str | None] = {}
         self._sessions: dict[str, DeviceRingSession] = {}  # by satellite entity id
         self._force: set[str] = set()
@@ -587,7 +589,9 @@ class DeviceAlarms:
         was = self._reports.get(device.device_id)
         report = self._take_report(device, event.data["new_state"])
         if report is None:
-            return  # unavailable, or no longer a version 1 device
+            # Unavailable, or no longer a version 1 device: whatever rang is out of reach.
+            self._ring_ended(device.target, "unavailable")
+            return
         record = self._records[device.device_id]
         if was is None:
             # Back (reconnected, restarted) or new: it gets its list.
@@ -789,12 +793,17 @@ class DeviceAlarms:
                 return
 
     async def _sync(self, device: HoldingDevice, *, force: bool) -> None:
+        if self._reports.get(device.device_id) is None:
+            return  # not connected: it gets its list when its sensor reports again
         record = self._records.setdefault(device.device_id, _DeviceRecord())
         now = dt_util.utcnow()
         entries, skips = self._entries(device.target, record, now)
-        if not force and device.device_id not in self._failed:
-            if self._sent.get(device.device_id) == _sent_key(entries, skips):
-                return
+        key = _sent_key(entries, skips)
+        if not force and key in (
+            self._sent.get(device.device_id),
+            self._failed.get(device.device_id),
+        ):
+            return
         # A skip used up on the device is armed again only by a false (device-alarms.md
         # 2.5): one skip after another, inside the time a passed one is kept, needs it.
         rearm = {
@@ -830,9 +839,9 @@ class DeviceAlarms:
             "Sending %s alarm(s) to %s, revision %s", len(entries), device.target, revision
         )
         if not await self._call(device, SERVICE_SYNC, revision=revision, alarms=payload):
-            self._failed.add(device.device_id)
+            self._failed[device.device_id] = _sent_key(entries, skips)
             return False
-        self._failed.discard(device.device_id)
+        self._failed.pop(device.device_id, None)
         self._sent[device.device_id] = _sent_key(entries, skips)
         carried: dict[str, tuple[int, str]] = {}
         for entry in entries:
@@ -862,7 +871,7 @@ class DeviceAlarms:
         for alarm in alarms:
             skip = self._skip(alarm, record, now)
             entry = self._entry(alarm, skip is not None)
-            grown = len(_dump(entry)) + (1 if entries else 0)
+            grown = len(_dump(entry).encode()) + (1 if entries else 0)
             if len(entries) >= MAX_ALARMS or size + grown > MAX_LIST_BYTES:
                 left_out += 1
                 continue
@@ -933,6 +942,9 @@ class DeviceAlarms:
             record = self._records.get(device.device_id)
             if record is None or not record.carried or device.device_id in self._clearing:
                 continue
+            state = self.hass.states.get(device.sensor)
+            if DeviceReport.parse(state.state if state else None) is None:
+                continue  # not connected: when its sensor reports again
             self._clearing.add(device.device_id)
             self.hass.async_create_task(self._clear(device, record))
 

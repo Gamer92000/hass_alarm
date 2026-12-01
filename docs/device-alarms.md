@@ -246,9 +246,11 @@ stop* does not apply to alarms a satellite rings itself.
    every (re)connect of the device, and when the sensor's `rev` is lower than the last revision
    sent.
    *Voice Alarms* also sends it at its start, and when the device reports a revision above the
-   last one sent (synced by an earlier install). A refusal is logged and not retried until
-   something changes, so that a list the device refuses is not sent over and over; the device's
-   alarms are then rung by Home Assistant. A list that did not change is not sent again.
+   last one sent (synced by an earlier install). A list that did not change is not sent again.
+   A refusal is logged and not retried until something changes, so that a list the device
+   refuses is not sent over and over; the device's alarms are then rung by Home Assistant. A
+   sync whose call failed is tried again when the list changes or the device reconnects, and
+   nothing is sent to a device whose sensor is unavailable (it gets its list when it is back).
 4. **Once alarms**: send `date`. A once alarm that rang is inert on the device (2.4), so it may
    stay in the list. Remove it only once its ring is over: after the device reported it
    `dismissed` (any reason) or `missed`, or when the sensor's `ringing` no longer names it and

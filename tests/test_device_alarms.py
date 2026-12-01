@@ -30,6 +30,7 @@ from custom_components.voice_alarms.device import REVISION_EPOCH, DeviceRingSess
 from custom_components.voice_alarms.models import Alarm
 from homeassistant.components.assist_satellite import DOMAIN as SAT_DOMAIN
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -660,7 +661,7 @@ async def test_device_comes_later(
 
 
 async def test_held_after_a_restart_while_the_satellite_is_off(
-    hass: HomeAssistant, local_tz, freezer, satellites, announced, hass_storage
+    hass: HomeAssistant, local_tz, freezer, satellites, announced, hass_storage, caplog
 ) -> None:
     """ESPHome has no actions of a device that has not connected; it still holds its alarms."""
     freezer.move_to(START)
@@ -707,3 +708,51 @@ async def test_held_after_a_restart_while_the_satellite_is_off(
     await hass.async_block_till_done()
     assert announced == []
     assert alarm.id in manager.alarms  # until the satellite says its ring is over
+
+    # Nothing is tried while it is off, however long that lasts.
+    for minute in (6, 7, 8):
+        await _advance(hass, freezer, START.replace(minute=minute))
+    assert "failed" not in caplog.text
+
+    # It connects: ESPHome registers its actions, its sensor reports; it gets its list once.
+    device = FakeDevice(hass)
+    device.rev = rev
+    device.register()
+    device.report(ringing=alarm.id)
+    await hass.async_block_till_done()
+    assert len(device.syncs) == 1
+    assert list(device.entries()) == [alarm.id]
+    assert device.last["revision"] > rev
+    assert hass.states.get(RINGING).state == "on"
+    await _advance(hass, freezer, START.replace(minute=9))
+    assert len(device.syncs) == 1
+
+    # Off again in the middle of the ring: its ring can no longer be shown or stopped.
+    hass.states.async_set(SENSOR, "unavailable")
+    await hass.async_block_till_done()
+    assert hass.states.get(RINGING).state == "off"
+
+
+async def test_failed_sync_is_not_repeated_at_every_check(
+    hass: HomeAssistant, held, freezer
+) -> None:
+    manager = held.manager
+    attempts: list[int] = []
+
+    async def failing(call: ServiceCall) -> None:
+        attempts.append(call.data["revision"])
+        raise HomeAssistantError("device not connected")
+
+    hass.services.async_register("esphome", f"{NODE}_voice_alarms_sync", failing)
+    alarm = await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(7, 0)))
+    await hass.async_block_till_done()
+    assert len(attempts) == 1
+    assert not manager.device.holds(alarm)
+    for minute in (1, 2, 3):
+        await _advance(hass, freezer, START.replace(minute=minute))
+    assert len(attempts) == 1
+    # A change of the list is tried again.
+    await manager.async_update_alarm(alarm.id, time=time(7, 15))
+    await hass.async_block_till_done()
+    assert len(attempts) == 2
+    assert attempts[1] > attempts[0]
