@@ -17,6 +17,9 @@ PLATFORMS: Final = [
 
 STORAGE_KEY: Final = f"{DOMAIN}.alarms"
 STORAGE_VERSION: Final = 1
+# What is remembered of satellites that keep alarms themselves (device.py).
+DEVICE_STORAGE_KEY: Final = f"{DOMAIN}.devices"
+DEVICE_STORAGE_VERSION: Final = 1
 
 # Options (all stored in the config entry options)
 CONF_DEFAULT_DURATION: Final = "default_duration"  # seconds
@@ -32,6 +35,8 @@ CONF_DEVICE_STOP_PAUSE: Final = "device_stop_pause"  # seconds, 0 = dismiss
 # A time said without morning or evening ("at 8") rings at whichever of 08:00 and 20:00
 # comes first.
 CONF_TWELVE_HOUR: Final = "twelve_hour"
+# Satellites that can keep alarms (docs/device-alarms.md) get them and ring them themselves.
+CONF_DEVICE_ALARMS: Final = "device_alarms"
 
 DEFAULT_DURATION: Final = 300
 DEFAULT_RAMP_SECONDS: Final = 30
@@ -42,6 +47,9 @@ DEFAULT_REMINDER_INTERVAL: Final = 60
 DEFAULT_MISSED_GRACE: Final = 600
 DEFAULT_DEVICE_STOP_PAUSE: Final = 0
 DEFAULT_TWELVE_HOUR: Final = False
+DEFAULT_DEVICE_ALARMS: Final = True
+# The snooze service's default, and the snooze satellites that keep alarms are given.
+DEFAULT_SNOOZE_MINUTES: Final = 9
 DEFAULT_TEST_DURATION: Final = 20
 MAX_ALARM_DURATION: Final = 86400  # seconds
 MAX_SNOOZE_MINUTES: Final = 1440

@@ -14,7 +14,8 @@
           "reminder_interval": "Pausa entre as repetições de um lembrete",
           "missed_grace": "Tocar mesmo assim um alarme perdido há no máximo",
           "device_stop_pause": "Quando o alarme é parado no próprio dispositivo, voltar a tocar depois de (0 = considerar desligado)",
-          "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite"
+          "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite",
+          "device_alarms": "Satélites que podem guardar alarmes os tocam por conta própria (também com o Home Assistant fora do ar)"
         }
       }
     },
@@ -41,7 +42,8 @@
           "reminder_interval": "Pausa entre as repetições de um lembrete",
           "missed_grace": "Tocar mesmo assim um alarme perdido há no máximo",
           "device_stop_pause": "Quando o alarme é parado no próprio dispositivo, voltar a tocar depois de (0 = considerar desligado)",
-          "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite"
+          "twelve_hour": "Entender um horário dito sem manhã ou noite (“às 8”, “às 7h30”) como o que vier primeiro, de manhã ou à noite",
+          "device_alarms": "Satélites que podem guardar alarmes os tocam por conta própria (também com o Home Assistant fora do ar)"
         }
       }
     },

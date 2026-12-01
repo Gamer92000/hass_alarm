@@ -1,0 +1,977 @@
+"""Alarms kept on the satellite: the Home Assistant side of docs/device-alarms.md.
+
+A satellite that implements the device alarm protocol (the ESPHome component
+esphome-voice-alarms, hassmic on Amazon Echos) gets its alarms as one list, stores them
+and rings them on its own clock, so they ring when Home Assistant or the network is down.
+This module finds such satellites, sends them their lists, tells the manager which alarms
+a satellite holds (Home Assistant then does not announce them), and turns what the
+satellite reports into ringing state, dismiss and snooze.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.const import (
+    EVENT_SERVICE_REGISTERED,
+    EVENT_SERVICE_REMOVED,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_DEVICE_ALARMS,
+    DEFAULT_DEVICE_ALARMS,
+    DEFAULT_SNOOZE_MINUTES,
+    DEVICE_STORAGE_KEY,
+    DEVICE_STORAGE_VERSION,
+    KIND_ALARM,
+)
+from .i18n import default_language, tr
+from .models import Alarm
+from .targets import Target, get_target_for_device
+
+if TYPE_CHECKING:
+    from .manager import AlarmManager
+
+_LOGGER = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 1
+ESPHOME_DOMAIN = "esphome"
+# Where the device fires it (needs "Allow the device to perform Home Assistant actions").
+DEVICE_EVENT = "esphome.voice_alarms"
+SERVICE_SYNC = "voice_alarms_sync"
+SERVICE_DISMISS = "voice_alarms_dismiss"
+SERVICE_SNOOZE = "voice_alarms_snooze"
+# The text sensor "Voice Alarms" as ESPHome's unique ids name it: version 1
+# ("<mac>-text_sensor-voice_alarms", by object id) and versions 2 and 3 (by name,
+# "<mac>-text_sensor-Voice Alarms", "<mac>/<device id>/text_sensor/Voice Alarms").
+_SENSOR_UNIQUE_ID = re.compile(r"[-/]text_sensor[-/](?:voice_alarms|Voice Alarms)$")
+
+# Limits of the list (device-alarms.md 2.2). What does not fit stays Home Assistant's
+# to ring.
+MAX_ALARMS = 32
+MAX_LIST_BYTES = 8192
+MAX_LABEL_BYTES = 64
+MIN_DURATION = 10
+MAX_DURATION = 3600
+MAX_RAMP = 300
+DEVICE_SNOOZE_SECONDS = DEFAULT_SNOOZE_MINUTES * 60
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# Revisions are seconds since this moment: a signed 32-bit integer on the device, and
+# a time, so that they keep increasing over a reinstall of the integration.
+REVISION_EPOCH = datetime(2026, 1, 1, tzinfo=dt_util.UTC)
+# The device still rings an occurrence it notices up to 10 minutes late (its clock set
+# late after a power cut). A skip_next cleared before that could make the skipped
+# occurrence ring, so it is cleared a minute after.
+SKIP_SETTLE = timedelta(minutes=11)
+# A once alarm the device holds stays in the list until its ring is over; the device
+# needs a moment after its time to report it ringing.
+RING_START_SLACK = timedelta(seconds=60)
+# A once alarm whose end never got reported (the satellite never came back) goes after this.
+AWAIT_END_MAX = timedelta(days=1)
+CHECK_INTERVAL = timedelta(seconds=30)
+MAX_GONE = 32
+
+
+@dataclass(slots=True)
+class DeviceReport:
+    """The satellite's text sensor (device-alarms.md 1)."""
+
+    rev: int
+    count: int
+    ringing: str | None
+    next: datetime | None
+    clock: bool
+    error: str | None
+
+    @classmethod
+    def parse(cls, value: str | None) -> DeviceReport | None:
+        """Parse the sensor's state; None unless it is a version 1 report."""
+        if not value or value in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        try:
+            data = json.loads(value)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("v") != PROTOCOL_VERSION:
+            return None
+        rev = data.get("rev")
+        if not isinstance(rev, int) or isinstance(rev, bool):
+            return None
+        ringing = data.get("ringing")
+        nxt = None
+        if isinstance(data.get("next"), str):
+            parsed = dt_util.parse_datetime(data["next"])
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt_util.get_default_time_zone())
+                nxt = dt_util.as_utc(parsed)
+        error = data.get("error")
+        return cls(
+            rev=rev,
+            count=data.get("count") if isinstance(data.get("count"), int) else 0,
+            ringing=ringing if isinstance(ringing, str) and ringing else None,
+            next=nxt,
+            clock=data.get("clock") is True,
+            error=error if isinstance(error, str) and error else None,
+        )
+
+
+@dataclass(slots=True)
+class HoldingDevice:
+    """A satellite that has the protocol's text sensor and sync action."""
+
+    target: str  # the assist_satellite entity
+    device_id: str
+    sensor: str  # the text sensor's entity id
+    node: str  # the ESPHome node name as its actions are named: <node>_voice_alarms_sync
+
+    def service(self, name: str) -> str:
+        """The esphome action ``name`` of this device."""
+        return f"{self.node}_{name}"
+
+
+@dataclass
+class _DeviceRecord:
+    """What is remembered of one device (stored, keyed by device id)."""
+
+    rev: int = 0  # the last revision sent
+    applied: int | None = None  # the last revision the device reported applied
+    known: bool = False  # it showed a version 1 report once
+    # Per alarm: the first revision that carried it as it is now, and how it was sent.
+    carried: dict[str, tuple[int, str]] = field(default_factory=dict)
+    # Per alarm: the occurrence a skip_next: true that was sent stood for.
+    skips: dict[str, datetime] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rev": self.rev,
+            "applied": self.applied,
+            "known": self.known,
+            "carried": {key: list(value) for key, value in self.carried.items()},
+            "skips": {key: value.isoformat() for key, value in self.skips.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _DeviceRecord:
+        skips: dict[str, datetime] = {}
+        for key, value in (data.get("skips") or {}).items():
+            if (parsed := dt_util.parse_datetime(value)) is not None:
+                skips[key] = dt_util.as_utc(parsed)
+        return cls(
+            rev=int(data.get("rev") or 0),
+            applied=data.get("applied"),
+            known=bool(data.get("known")),
+            carried={
+                key: (int(value[0]), str(value[1]))
+                for key, value in (data.get("carried") or {}).items()
+            },
+            skips=skips,
+        )
+
+
+class DeviceRingSession:
+    """An alarm ringing on the satellite itself, shown like a ring session of ours.
+
+    The binary sensor, the Dismiss button, the services and the intents use it as a
+    RingSession: it only knows what the device reports, and its dismiss is the device's.
+    """
+
+    kind = KIND_ALARM
+    message: str | None = None
+    origin = "device"
+
+    def __init__(self, devices: DeviceAlarms, target: Target, alarm_id: str) -> None:
+        self._devices = devices
+        self.target = target
+        self.alarms: list[Alarm] = []
+        self.id = f"device-{alarm_id}"
+        self.label = tr(default_language(), "label_alarm")
+        self.started = dt_util.utcnow()
+        self.state = "ringing"
+        self.dismissed = False
+        self.dismissed_by: str | None = None
+        self.finished_at: datetime | None = None
+        self.ringing_ids: list[str] = []
+        self.add(alarm_id)
+
+    @property
+    def active(self) -> bool:
+        """True until the device reports the ring over."""
+        return self.finished_at is None
+
+    @property
+    def alarm_ids(self) -> list[str]:
+        """Ids of the alarms ringing."""
+        return [alarm.id for alarm in self.alarms]
+
+    @property
+    def ends(self) -> datetime:
+        """When the ring stops by itself (as the device was told)."""
+        durations = [self._devices.duration(alarm) for alarm in self.alarms]
+        return self.started + timedelta(seconds=max(durations or [MAX_DURATION]))
+
+    def add(self, alarm_id: str) -> None:
+        """Another alarm joined the device's ring."""
+        if alarm_id in self.ringing_ids:
+            return
+        self.ringing_ids.append(alarm_id)
+        alarm = self._devices.manager.get_alarm(alarm_id)
+        if alarm is not None:
+            self.alarms.append(alarm)
+            self.label = " & ".join(a.label for a in self.alarms)
+
+    def dismiss(self, by: str = "user") -> None:
+        """Dismiss the ring on the device."""
+        if self.dismissed or not self.active:
+            return
+        self.dismissed = True
+        self.dismissed_by = by
+        self._devices.call_later(self, SERVICE_DISMISS)
+
+    async def wait_finished(self, timeout: float | None = None) -> None:
+        """Nothing runs here: the device rings."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise for the frontend."""
+        return {
+            "id": self.id,
+            "target": self.target.entity_id,
+            "target_name": self.target.display,
+            "kind": self.kind,
+            "label": self.label,
+            "message": None,
+            "alarm_ids": self.alarm_ids,
+            "state": self.state,
+            "origin": self.origin,
+            "started": self.started.isoformat(),
+            "ends": self.ends.isoformat(),
+            "dismissed_by": self.dismissed_by,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+        }
+
+
+class DeviceAlarms:
+    """Keep the alarm lists of satellites that hold alarms themselves."""
+
+    def __init__(self, hass: HomeAssistant, manager: AlarmManager) -> None:
+        self.hass = hass
+        self.manager = manager
+        self._store: Store[dict[str, Any]] = Store(hass, DEVICE_STORAGE_VERSION, DEVICE_STORAGE_KEY)
+        self._records: dict[str, _DeviceRecord] = {}
+        # Once alarms the device rang, kept until it reports the ring over: id -> occurrence.
+        self._awaiting: dict[str, datetime] = {}
+        self._devices: dict[str, HoldingDevice] = {}  # by satellite entity id
+        self._reports: dict[str, DeviceReport | None] = {}  # by device id
+        self._sent: dict[str, str] = {}  # by device id: the list last applied by a sync
+        self._failed: set[str] = set()  # device ids whose last sync did not go out
+        self._errors: dict[str, str | None] = {}
+        self._sessions: dict[str, DeviceRingSession] = {}  # by satellite entity id
+        self._force: set[str] = set()
+        self._clearing: set[str] = set()  # device ids whose list is being emptied
+        # Labels of once alarms removed after their ring, for the device's late reports.
+        self._gone: dict[str, str] = {}
+        self._sync_task: Any = None
+        self._sync_again = False
+        self._unsubs: list[CALLBACK_TYPE] = []
+        self._unsub_states: CALLBACK_TYPE | None = None
+        self._started = False
+
+    # ------------------------------------------------------------- options
+
+    @property
+    def enabled(self) -> bool:
+        """Whether satellites that can keep alarms ring them themselves."""
+        value = self.manager.entry.options.get(CONF_DEVICE_ALARMS)
+        return DEFAULT_DEVICE_ALARMS if value is None else bool(value)
+
+    def duration(self, alarm: Alarm) -> int:
+        """Ring duration as sent to the device."""
+        seconds = alarm.duration or self.manager.default_duration
+        return max(MIN_DURATION, min(MAX_DURATION, int(seconds)))
+
+    # ----------------------------------------------------------- lifecycle
+
+    async def async_load(self) -> None:
+        """Load what is remembered of the devices."""
+        data = await self._store.async_load() or {}
+        for device_id, record in (data.get("devices") or {}).items():
+            try:
+                self._records[device_id] = _DeviceRecord.from_dict(record)
+            except (TypeError, ValueError, IndexError):
+                _LOGGER.warning("Ignoring corrupt device alarm record of %s", device_id)
+        for alarm_id, value in (data.get("awaiting") or {}).items():
+            if (parsed := dt_util.parse_datetime(value)) is not None:
+                self._awaiting[alarm_id] = dt_util.as_utc(parsed)
+
+    @callback
+    def async_start(self) -> None:
+        """Find the devices and start following them."""
+        self._started = True
+        if not self.enabled and self._awaiting:
+            # Home Assistant rings them now: once alarms that rang go as they do.
+            self._awaiting.clear()
+            self._save()
+        self._unsubs.append(
+            self.hass.bus.async_listen(
+                EVENT_SERVICE_REGISTERED, self._service_changed, event_filter=_esphome_service
+            )
+        )
+        self._unsubs.append(
+            self.hass.bus.async_listen(
+                EVENT_SERVICE_REMOVED, self._service_changed, event_filter=_esphome_service
+            )
+        )
+        self._unsubs.append(
+            self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed)
+        )
+        self._unsubs.append(self.hass.bus.async_listen(DEVICE_EVENT, self._device_event))
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass, self._tick, CHECK_INTERVAL, cancel_on_shutdown=True
+            )
+        )
+        self._refresh()
+
+    async def async_stop(self) -> None:
+        """Stop following the devices."""
+        self._started = False
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        if self._unsub_states:
+            self._unsub_states()
+            self._unsub_states = None
+        if self._sync_task is not None:
+            await self._sync_task
+        await self._store.async_save(self._data_to_save())
+
+    def _data_to_save(self) -> dict[str, Any]:
+        return {
+            "devices": {key: record.to_dict() for key, record in self._records.items()},
+            "awaiting": {key: value.isoformat() for key, value in self._awaiting.items()},
+        }
+
+    @callback
+    def _save(self) -> None:
+        self._store.async_delay_save(self._data_to_save, 1)
+
+    # ----------------------------------------------------------- discovery
+
+    @callback
+    def _service_changed(self, _event: Event) -> None:
+        self._refresh()
+
+    @callback
+    def _registry_changed(self, event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        entity_id = event.data.get("entity_id", "")
+        if entity_id.startswith(("sensor.", "assist_satellite.")):
+            self._refresh()
+
+    @callback
+    def _refresh(self) -> None:
+        """Find the satellites that can hold alarms; sync those that newly can."""
+        if not self._started:
+            return
+        found: dict[str, HoldingDevice] = {}
+        for target in self.manager.targets():
+            if target.device_id and (device := self._resolve(target)):
+                found[target.entity_id] = device
+        if not self.enabled:
+            self._devices = {}
+            self._clear_leftovers(found.values())
+            self._track(found.values())
+            return
+        new = {
+            device.device_id
+            for entity_id, device in found.items()
+            if self._devices.get(entity_id) != device
+        }
+        self._devices = found
+        _LOGGER.debug("Satellites that can keep alarms: %s", sorted(found))
+        for device in found.values():
+            self._take_report(device, self.hass.states.get(device.sensor))
+        self._track(found.values())
+        if new:
+            self.schedule_sync(force=new)
+
+    def _resolve(self, target: Target) -> HoldingDevice | None:
+        """The protocol's sensor and actions of the satellite's device, if it has them."""
+        ent_reg = er.async_get(self.hass)
+        sensor = next(
+            (
+                entry.entity_id
+                for entry in er.async_entries_for_device(ent_reg, target.device_id or "")
+                if entry.domain == "sensor"
+                and entry.platform == ESPHOME_DOMAIN
+                and _SENSOR_UNIQUE_ID.search(entry.unique_id)
+            ),
+            None,
+        )
+        if sensor is None:
+            return None
+        # The satellite's ESPHome config entry keeps the node name its actions are named by.
+        device = dr.async_get(self.hass).async_get(target.device_id or "")
+        if device is None:
+            return None
+        satellite = ent_reg.async_get(target.entity_id)
+        entry_ids = [satellite.config_entry_id] if satellite else []
+        if hasattr(device, "config_entry_id"):  # 2026.10+: one config entry per device
+            entry_ids.append(device.config_entry_id)
+        else:
+            entry_ids.extend(device.config_entries)
+        for entry_id in dict.fromkeys(entry_ids):
+            entry = self.hass.config_entries.async_get_entry(entry_id) if entry_id else None
+            if entry is None or entry.domain != ESPHOME_DOMAIN:
+                continue
+            node = _node_name(entry)
+            if node and (
+                self.hass.services.has_service(ESPHOME_DOMAIN, f"{node}_{SERVICE_SYNC}")
+                or self._offline_known(device.id, sensor)
+            ):
+                return HoldingDevice(target.entity_id, device.id, sensor, node)
+        return None
+
+    def _offline_known(self, device_id: str, sensor: str) -> bool:
+        """A satellite seen holding alarms that is not connected (yet).
+
+        ESPHome registers a device's actions only once it connects: after a restart of
+        Home Assistant a satellite that is still off has none. It still holds its alarms.
+        """
+        record = self._records.get(device_id)
+        state = self.hass.states.get(sensor)
+        unseen = state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+        return unseen and record is not None and record.known
+
+    @callback
+    def _track(self, devices: Iterable[HoldingDevice]) -> None:
+        if self._unsub_states:
+            self._unsub_states()
+            self._unsub_states = None
+        sensors = sorted(device.sensor for device in devices)
+        if sensors:
+            self._unsub_states = async_track_state_change_event(
+                self.hass, sensors, self._sensor_changed
+            )
+
+    def device_for(self, entity_id: str) -> HoldingDevice | None:
+        """The satellite as a holding device, if it is one and holding is on."""
+        device = self._devices.get(entity_id)
+        if device is None:
+            return None
+        record = self._records.get(device.device_id)
+        if self._reports.get(device.device_id) is not None:
+            return device
+        # Unavailable (reconnecting, Home Assistant just started): as it was last seen.
+        state = self.hass.states.get(device.sensor)
+        unseen = state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+        return device if unseen and record is not None and record.known else None
+
+    # -------------------------------------------------------------- held
+
+    def holds(self, alarm: Alarm) -> bool:
+        """Whether the satellite holds the alarm as it is now (it rings it itself)."""
+        if alarm.kind != KIND_ALARM or not self.enabled:
+            return False
+        device = self.device_for(alarm.target)
+        if device is None:
+            return False
+        record = self._records.get(device.device_id)
+        if record is None or record.applied is None:
+            return False
+        carried = record.carried.get(alarm.id)
+        return carried is not None and record.applied >= carried[0]
+
+    def awaiting(self, alarm_id: str) -> bool:
+        """A once alarm the device rang, kept until the device reports its ring over."""
+        return alarm_id in self._awaiting
+
+    @callback
+    def rang(self, alarm: Alarm, occurrence: datetime) -> None:
+        """The satellite holds ``alarm`` and its ``occurrence`` has come: it rings it."""
+        _LOGGER.info(
+            "%s '%s' at %s rings on %s itself",
+            alarm.kind.title(),
+            alarm.label,
+            occurrence,
+            alarm.target,
+        )
+        if not alarm.is_recurring and alarm.id not in self._awaiting:
+            self._awaiting[alarm.id] = occurrence
+            self._save()
+
+    @callback
+    def forget(self, alarm_id: str) -> None:
+        """The alarm is gone."""
+        if self._awaiting.pop(alarm_id, None) is not None:
+            self._save()
+
+    @callback
+    def _ring_over(self, alarm_id: str, why: str) -> None:
+        """A once alarm's ring on the device is over: it goes, as Home Assistant's do."""
+        if self._awaiting.pop(alarm_id, None) is None:
+            return
+        self._save()
+        alarm = self.manager.get_alarm(alarm_id)
+        if alarm is not None and not alarm.is_recurring:
+            _LOGGER.info("Removing one-time %s '%s' (%s)", alarm.kind, alarm.label, why)
+            self._gone[alarm_id] = alarm.label
+            for old in list(self._gone)[:-MAX_GONE]:
+                del self._gone[old]
+            self.manager.remove_rung(alarm)
+
+    @callback
+    def _check_awaiting(self) -> None:
+        """Sensor-only end of a once alarm's ring (device-alarms.md 5.4).
+
+        The device's event is optional, so the sensor decides too: the ring is over once
+        the sensor no longer names the alarm and its next ring is not a snooze of it.
+        """
+        now = dt_util.utcnow()
+        for alarm_id, occurrence in list(self._awaiting.items()):
+            alarm = self.manager.get_alarm(alarm_id)
+            if alarm is None:
+                self.forget(alarm_id)
+                continue
+            if now - occurrence > AWAIT_END_MAX:
+                self._ring_over(alarm_id, "its satellite never reported the ring over")
+                continue
+            device = self._devices.get(alarm.target)
+            report = self._reports.get(device.device_id) if device else None
+            if report is None or not report.clock or report.ringing == alarm_id:
+                continue
+            if now < occurrence + RING_START_SLACK:
+                continue
+            if report.next is not None and (
+                now - RING_START_SLACK
+                <= report.next
+                <= now + timedelta(seconds=DEVICE_SNOOZE_SECONDS) + RING_START_SLACK
+            ):
+                continue  # may be its snooze (or the snooze ringing as the sensor catches up)
+            self._ring_over(alarm_id, "its ring on the satellite is over")
+
+    # ------------------------------------------------------------ reports
+
+    @callback
+    def _sensor_changed(self, event: Event[EventStateChangedData]) -> None:
+        device = next(
+            (d for d in self._devices.values() if d.sensor == event.data["entity_id"]), None
+        )
+        if device is None:
+            if not self.enabled:
+                self._refresh()  # a satellite whose list is to be emptied may be back
+            return
+        was = self._reports.get(device.device_id)
+        report = self._take_report(device, event.data["new_state"])
+        if report is None:
+            return  # unavailable, or no longer a version 1 device
+        record = self._records[device.device_id]
+        if was is None:
+            # Back (reconnected, restarted) or new: it gets its list.
+            self.schedule_sync(force={device.device_id})
+        elif report.rev != was.rev and report.rev < record.rev:
+            # It lost a sync (restarted, flash not written): send the list again.
+            _LOGGER.info(
+                "%s reports alarm revision %s, %s was sent: sending its alarms again",
+                device.target,
+                report.rev,
+                record.rev,
+            )
+            self.schedule_sync(force={device.device_id})
+        elif report.rev > record.rev:
+            # Synced by someone else (a reinstall of the integration): ours goes above it.
+            self.schedule_sync(force={device.device_id})
+        self._update_session(device, report)
+        self._check_awaiting()
+
+    @callback
+    def _take_report(self, device: HoldingDevice, state: Any) -> DeviceReport | None:
+        """Remember the sensor's report; it decides what the device holds."""
+        report = DeviceReport.parse(state.state if state is not None else None)
+        self._reports[device.device_id] = report
+        if report is None:
+            return None
+        record = self._records.setdefault(device.device_id, _DeviceRecord())
+        if not record.known or record.applied != report.rev:
+            record.known = True
+            record.applied = report.rev
+            self._save()
+        if report.error != self._errors.get(device.device_id):
+            self._errors[device.device_id] = report.error
+            if report.error:
+                _LOGGER.warning(
+                    "%s did not take its alarms (Home Assistant rings them): %s",
+                    device.target,
+                    report.error,
+                )
+        return report
+
+    @callback
+    def _update_session(self, device: HoldingDevice, report: DeviceReport) -> None:
+        session = self._sessions.get(device.target)
+        if report.ringing is not None:
+            if session is None or not session.active:
+                self._ring_started(device.target, report.ringing)
+            else:
+                session.add(report.ringing)
+                self.manager.session_changed(session)
+        elif session is not None and session.active:
+            self._ring_ended(device.target, None)
+
+    @callback
+    def _ring_started(self, entity_id: str, alarm_id: str) -> DeviceRingSession | None:
+        target = self.manager.target(entity_id)
+        if target is None:
+            return None
+        session = DeviceRingSession(self, target, alarm_id)
+        self._sessions[entity_id] = session
+        _LOGGER.info("%s rings '%s' itself", target.display, session.label)
+        self.manager.session_changed(session)
+        return session
+
+    @callback
+    def _ring_ended(self, entity_id: str, how: str | None) -> None:
+        session = self._sessions.get(entity_id)
+        if session is None or not session.active:
+            return
+        if session.dismissed_by is None:
+            session.dismissed_by = how or "device"
+        session.dismissed = True
+        session.state = "done"
+        session.finished_at = dt_util.utcnow()
+        self.manager.device_session_finished(session)
+
+    @callback
+    def _device_event(self, event: Event) -> None:
+        """The device's report of one alarm (device-alarms.md 4)."""
+        target = get_target_for_device(self.hass, event.data.get("device_id"))
+        if target is None or target.entity_id not in self._devices:
+            return
+        kind = event.data.get("type")
+        alarm_id = event.data.get("id") or ""
+        alarm = self.manager.get_alarm(alarm_id)
+        if kind == "ringing" and alarm_id:
+            session = self._sessions.get(target.entity_id)
+            if session is None or not session.active:
+                self._ring_started(target.entity_id, alarm_id)
+            else:
+                session.add(alarm_id)
+        elif kind in ("dismissed", "snoozed"):
+            how = {"timeout": "timeout", "snoozed": "snooze"}.get(
+                event.data.get("reason") or kind, "device"
+            )
+            session = self._sessions.get(target.entity_id)
+            if session is not None and session.active and session.dismissed_by is None:
+                session.dismissed_by = how
+            if kind == "dismissed":
+                self._ring_over(alarm_id, "dismissed on the satellite")
+        elif kind == "missed":
+            _LOGGER.warning(
+                "%s missed alarm '%s': it noticed the time more than 10 minutes late "
+                "(clock not set after a power cut, or switched off)",
+                target.display,
+                alarm.label if alarm else self._gone.get(alarm_id, alarm_id),
+            )
+            self._ring_over(alarm_id, "missed on the satellite")
+        elif kind == "refused":
+            _LOGGER.warning(
+                "%s refused its alarms (Home Assistant rings them): %s",
+                target.display,
+                event.data.get("reason"),
+            )
+
+    @callback
+    def _tick(self, _now: datetime) -> None:
+        self._check_awaiting()
+        # A skip whose occurrence has settled goes out as skip_next: false (and so on).
+        self.schedule_sync()
+
+    # ---------------------------------------------------------- sessions
+
+    def session_for(self, entity_id: str) -> DeviceRingSession | None:
+        """The ring on the satellite itself, while it lasts."""
+        session = self._sessions.get(entity_id)
+        return session if session is not None and session.active else None
+
+    def sessions(self) -> list[DeviceRingSession]:
+        """Rings on satellites."""
+        return [s for s in self._sessions.values() if s.active]
+
+    @callback
+    def call_later(self, session: DeviceRingSession, service: str) -> None:
+        """Call ``service`` of the session's device in the background."""
+        device = self._devices.get(session.target.entity_id)
+        if device is None:
+            _LOGGER.warning("Cannot reach %s to stop its alarm", session.target.display)
+            return
+        self.hass.async_create_task(self._call(device, service))
+
+    async def _call(self, device: HoldingDevice, service: str, **data: Any) -> bool:
+        try:
+            await self.hass.services.async_call(
+                ESPHOME_DOMAIN, device.service(service), data, blocking=True
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning("Calling %s of %s failed: %s", service, device.target, err)
+            return False
+        return True
+
+    async def async_snooze(self, session: DeviceRingSession) -> Alarm:
+        """Snooze the ring on the device for the alarm's own snooze length.
+
+        Returns an alarm that is not stored, only telling when it rings again: the
+        snooze is the device's.
+        """
+        session.dismissed = True
+        session.dismissed_by = "snooze"
+        self.call_later(session, SERVICE_SNOOZE)
+        when = dt_util.as_local(dt_util.utcnow() + timedelta(seconds=DEVICE_SNOOZE_SECONDS))
+        base = session.alarms[0] if session.alarms else None
+        snoozed = Alarm(
+            target=session.target.entity_id,
+            time=when.time(),
+            date=when.date(),
+            name=tr(default_language(), "snoozed_name", label=session.label),
+            kind=KIND_ALARM,
+        )
+        if base is not None:
+            snoozed.id = base.id
+        return snoozed
+
+    # -------------------------------------------------------------- sync
+
+    @callback
+    def schedule_sync(self, force: set[str] | None = None) -> None:
+        """Send every holding satellite its list where it changed (or ``force``)."""
+        if force:
+            self._force |= force
+        if not self._started or not self.enabled:
+            return
+        if self._sync_task is not None and not self._sync_task.done():
+            self._sync_again = True
+            return
+        self._sync_task = self.hass.async_create_task(self._sync_all(), eager_start=False)
+
+    async def _sync_all(self) -> None:
+        while True:
+            self._sync_again = False
+            for entity_id in list(self._devices):
+                device = self.device_for(entity_id)
+                if device is None or not self._started:
+                    continue
+                force = device.device_id in self._force
+                self._force.discard(device.device_id)
+                await self._sync(device, force=force)
+            if not self._sync_again:
+                return
+
+    async def _sync(self, device: HoldingDevice, *, force: bool) -> None:
+        record = self._records.setdefault(device.device_id, _DeviceRecord())
+        now = dt_util.utcnow()
+        entries, skips = self._entries(device.target, record, now)
+        if not force and device.device_id not in self._failed:
+            if self._sent.get(device.device_id) == _sent_key(entries, skips):
+                return
+        # A skip used up on the device is armed again only by a false (device-alarms.md
+        # 2.5): one skip after another, inside the time a passed one is kept, needs it.
+        rearm = {
+            alarm_id
+            for alarm_id, occurrence in skips.items()
+            if alarm_id in record.skips and record.skips[alarm_id] != occurrence
+        }
+        if rearm:
+            first = [
+                {**entry, "skip_next": False} if entry["id"] in rearm else entry
+                for entry in entries
+            ]
+            if not await self._send(device, record, first, {}):
+                return
+        await self._send(device, record, entries, skips)
+
+    async def _send(
+        self,
+        device: HoldingDevice,
+        record: _DeviceRecord,
+        entries: list[dict[str, Any]],
+        skips: dict[str, datetime],
+    ) -> bool:
+        now = dt_util.utcnow()
+        seconds = int((now - REVISION_EPOCH).total_seconds())
+        revision = max(record.rev + 1, seconds, (record.applied or 0) + 1)
+        payload = json.dumps(
+            {"v": PROTOCOL_VERSION, "alarms": entries}, separators=(",", ":"), ensure_ascii=False
+        )
+        record.rev = revision
+        self._save()
+        _LOGGER.debug(
+            "Sending %s alarm(s) to %s, revision %s", len(entries), device.target, revision
+        )
+        if not await self._call(device, SERVICE_SYNC, revision=revision, alarms=payload):
+            self._failed.add(device.device_id)
+            return False
+        self._failed.discard(device.device_id)
+        self._sent[device.device_id] = _sent_key(entries, skips)
+        carried: dict[str, tuple[int, str]] = {}
+        for entry in entries:
+            sent = _dump(entry)
+            before = record.carried.get(entry["id"])
+            carried[entry["id"]] = before if before and before[1] == sent else (revision, sent)
+        record.carried = carried
+        record.skips = dict(skips)
+        self._save()
+        return True
+
+    def _entries(
+        self, entity_id: str, record: _DeviceRecord, now: datetime
+    ) -> tuple[list[dict[str, Any]], dict[str, datetime]]:
+        """The satellite's list: its alarms (never reminders), as many as fit."""
+        alarms = [
+            alarm
+            for alarm in self.manager.alarms_for_target(entity_id)
+            if alarm.kind == KIND_ALARM and _ID_RE.match(alarm.id)
+        ]
+        # A once alarm that is ringing must stay, or the list would stop it.
+        alarms.sort(key=lambda alarm: not self.awaiting(alarm.id))
+        entries: list[dict[str, Any]] = []
+        skips: dict[str, datetime] = {}
+        size = len(_dump({"v": PROTOCOL_VERSION, "alarms": []}))
+        left_out = 0
+        for alarm in alarms:
+            skip = self._skip(alarm, record, now)
+            entry = self._entry(alarm, skip is not None)
+            grown = len(_dump(entry)) + (1 if entries else 0)
+            if len(entries) >= MAX_ALARMS or size + grown > MAX_LIST_BYTES:
+                left_out += 1
+                continue
+            entries.append(entry)
+            size += grown
+            if skip is not None:
+                skips[alarm.id] = skip
+        if left_out:
+            _LOGGER.warning(
+                "%s alarm(s) of %s do not fit into its list (%s at most): Home Assistant "
+                "rings them",
+                left_out,
+                entity_id,
+                MAX_ALARMS,
+            )
+        return entries, skips
+
+    @staticmethod
+    def _skip(alarm: Alarm, record: _DeviceRecord, now: datetime) -> datetime | None:
+        """The occurrence the device should still skip, if any (device-alarms.md 2.5).
+
+        A skip stays true until SKIP_SETTLE after its occurrence, also after Home
+        Assistant forgot it: the device may only notice the occurrence late.
+        """
+        if not alarm.is_recurring:
+            return None
+        if alarm.skipped_occurrence is not None and alarm.skipped_occurrence > now - SKIP_SETTLE:
+            return alarm.skipped_occurrence
+        sent = record.skips.get(alarm.id)
+        if (
+            sent is not None
+            and now - SKIP_SETTLE < sent <= now
+            and alarm.next_scheduled(sent - timedelta(microseconds=1)) == sent
+        ):
+            return sent
+        return None
+
+    def _entry(self, alarm: Alarm, skip_next: bool) -> dict[str, Any]:
+        """One alarm as the device takes it (device-alarms.md 2.2)."""
+        ramp = self.manager.ramp
+        volume = self.manager.alarm_volume
+        entry: dict[str, Any] = {
+            "id": alarm.id,
+            "time": alarm.time.strftime("%H:%M"),
+            "days": list(alarm.weekdays),
+            "enabled": alarm.enabled,
+            "skip_next": skip_next,
+            "label": _cut(alarm.label, MAX_LABEL_BYTES),
+            "duration_s": self.duration(alarm),
+            "ramp_s": max(0, min(MAX_RAMP, round(ramp.seconds))),
+            "ramp_start": round(ramp.start, 3),
+            "volume": None if volume is None else round(volume, 3),
+            "snooze_s": DEVICE_SNOOZE_SECONDS,
+        }
+        if not alarm.is_recurring and alarm.date is not None:
+            entry["date"] = alarm.date.isoformat()
+        return entry
+
+    # ----------------------------------------------------- holding off
+
+    @callback
+    def _clear_leftovers(self, devices: Iterable[HoldingDevice]) -> None:
+        """Holding is off: empty the lists of satellites that were given one.
+
+        Otherwise they would go on ringing what Home Assistant now rings as well.
+        """
+        for device in devices:
+            record = self._records.get(device.device_id)
+            if record is None or not record.carried or device.device_id in self._clearing:
+                continue
+            self._clearing.add(device.device_id)
+            self.hass.async_create_task(self._clear(device, record))
+
+    async def _clear(self, device: HoldingDevice, record: _DeviceRecord) -> None:
+        try:
+            if await self._send(device, record, [], {}):
+                _LOGGER.info("Emptied the alarm list of %s: keeping alarms is off", device.target)
+        finally:
+            self._clearing.discard(device.device_id)
+
+
+def _node_name(entry: Any) -> str | None:
+    """The node name ESPHome names a device's actions by (hyphens as underscores).
+
+    ESPHome registers ``esphome.<name>_<action>`` with the name the device reports;
+    the config entry keeps that name as ``device_name``.
+    """
+    runtime = getattr(entry, "runtime_data", None)
+    info = getattr(runtime, "device_info", None)
+    name = getattr(info, "name", None) or entry.data.get("device_name")
+    return name.replace("-", "_") if isinstance(name, str) and name else None
+
+
+@callback
+def _esphome_service(event_data: dict[str, Any]) -> bool:
+    return event_data.get("domain") == ESPHOME_DOMAIN and str(
+        event_data.get("service", "")
+    ).endswith(SERVICE_SYNC)
+
+
+def _sent_key(entries: list[dict[str, Any]], skips: dict[str, datetime]) -> str:
+    """What a sync sent: the list, and which occurrence each skip_next stood for."""
+    return _dump([entries, {key: value.isoformat() for key, value in skips.items()}])
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+
+
+def _cut(text: str, limit: int) -> str:
+    """``text`` cut to at most ``limit`` UTF-8 bytes, never inside a character."""
+    return text.encode()[:limit].decode(errors="ignore")

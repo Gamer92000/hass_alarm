@@ -52,6 +52,7 @@ from .const import (
     DEFAULT_RAMP_START,
     DEFAULT_REMINDER_INTERVAL,
     DEFAULT_REMINDER_REPEATS,
+    DEFAULT_SNOOZE_MINUTES,
     DEFAULT_TWELVE_HOUR,
     DISMISSED_ON_PURPOSE,
     DOMAIN,
@@ -68,6 +69,7 @@ from .const import (
     STORAGE_VERSION,
     TARGET_ENTITY_SUFFIXES,
 )
+from .device import DeviceAlarms, DeviceRingSession
 from .http import StreamRegistry
 from .i18n import LocalizedError, default_language, tr
 from .models import Alarm, combine_local, is_valid_sound
@@ -120,6 +122,8 @@ class AlarmManager:
         self._put_back_at_stop: dict[str, tuple[datetime | None, datetime]] = {}
         self._lock = asyncio.Lock()
         self._started = False
+        # Satellites that keep their alarms and ring them themselves.
+        self.device = DeviceAlarms(hass, self)
 
     # ------------------------------------------------------------- options
 
@@ -229,6 +233,7 @@ class AlarmManager:
 
     async def async_load(self) -> None:
         """Load alarms from storage."""
+        await self.device.async_load()
         data = await self._store.async_load()
         if not data:
             return
@@ -254,11 +259,14 @@ class AlarmManager:
             EVENT_HOMEASSISTANT_STOP, self._hass_stopping
         )
         self._started = True
+        # Before the first check: alarms a satellite holds are not rung here.
+        self.device.async_start()
         await self._process()
 
     async def async_stop(self) -> None:
         """Stop scheduling and ringing."""
         self._started = False
+        await self.device.async_stop()
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
@@ -293,7 +301,7 @@ class AlarmManager:
         self._started = False
         interrupted = [
             alarm
-            for session in self.active_sessions()
+            for session in self._ring_sessions()
             if not session.dismissed
             for alarm in session.alarms
         ]
@@ -433,6 +441,16 @@ class AlarmManager:
     @callback
     def _notify_alarms(self) -> None:
         async_dispatcher_send(self.hass, SIGNAL_ALARMS_UPDATED)
+        # Satellites that keep alarms get their list again where it changed.
+        self.device.schedule_sync()
+
+    @callback
+    def remove_rung(self, alarm: Alarm) -> None:
+        """Remove a one-time alarm whose ring on its satellite is over."""
+        if self.alarms.get(alarm.id) is alarm:
+            del self.alarms[alarm.id]
+            self._save()
+            self._notify_alarms()
 
     @callback
     def _notify_ringing(self) -> None:
@@ -622,6 +640,7 @@ class AlarmManager:
         alarm = self.alarms.pop(alarm_id, None)
         if alarm is None:
             raise AlarmError("err_no_such_alarm", alarm_id=alarm_id)
+        self.device.forget(alarm_id)
         self._save()
         self._notify_alarms()
         await self._process()
@@ -654,12 +673,20 @@ class AlarmManager:
 
     # ------------------------------------------------------------- ringing
 
-    def active_sessions(self) -> list[RingSession]:
-        """Sessions that are ringing or paused."""
+    def active_sessions(self) -> list[RingSession | DeviceRingSession]:
+        """Sessions that are ringing or paused, rings on satellites that keep alarms included."""
+        return [*self._ring_sessions(), *self.device.sessions()]
+
+    def session_for_target(self, entity_id: str) -> RingSession | DeviceRingSession | None:
+        """Active session on a satellite (ours, else the satellite's own ring)."""
+        return self._ring_session(entity_id) or self.device.session_for(entity_id)
+
+    def _ring_sessions(self) -> list[RingSession]:
+        """Sessions of ours (not rings on satellites) that are ringing or paused."""
         return [s for s in self.sessions.values() if s.active]
 
-    def session_for_target(self, entity_id: str) -> RingSession | None:
-        """Active session on a satellite."""
+    def _ring_session(self, entity_id: str) -> RingSession | None:
+        """Our active session on a satellite."""
         session = self.sessions.get(entity_id)
         return session if session and session.active else None
 
@@ -692,7 +719,7 @@ class AlarmManager:
         never interrupt anything and anything interrupts a test.
         """
         entity_id = target.entity_id
-        existing = self.session_for_target(entity_id)
+        existing = self._ring_session(entity_id)
         if existing is not None and existing.dismissed:
             # Dismissed and only finishing: nothing to join or to repeat later.
             predecessor: RingSession | None = existing
@@ -750,10 +777,16 @@ class AlarmManager:
             session.dismiss(by=by)
         return sessions
 
-    async def async_snooze(self, session: RingSession, minutes: int) -> Alarm:
+    async def async_snooze(self, session: RingSession | DeviceRingSession, minutes: int) -> Alarm:
         """Dismiss a session and ring again in ``minutes`` minutes."""
         if not 1 <= minutes <= MAX_SNOOZE_MINUTES:
             raise AlarmError("err_snooze_minutes")
+        if isinstance(session, DeviceRingSession) and minutes == DEFAULT_SNOOZE_MINUTES:
+            # The length the satellite was given (snooze_s): its own snooze.
+            return await self.device.async_snooze(session)
+        # Any other length, also on a satellite that rings by itself: the ring is
+        # dismissed and a one-time alarm is added for the time, which that satellite
+        # then gets in its list (and Home Assistant rings, if it does not take it in time).
         # Alarms ring on the minute. Round up, so that a snooze is never
         # noticeably short, unless that would add almost a whole minute.
         exact = dt_util.utcnow() + timedelta(minutes=minutes)
@@ -784,6 +817,13 @@ class AlarmManager:
         self._notify_ringing()
 
     @callback
+    def device_session_finished(self, session: DeviceRingSession) -> None:
+        """A ring on a satellite that keeps alarms ended."""
+        self.recent_sessions.append(session)  # type: ignore[arg-type]
+        del self.recent_sessions[:-MAX_RECENT_SESSIONS]
+        self._notify_ringing()
+
+    @callback
     def session_finished(self, session: RingSession) -> None:
         """A session ended (called by the session)."""
         if self.sessions.get(session.target.entity_id) is session:
@@ -807,7 +847,7 @@ class AlarmManager:
         in_play = {alarm.id for queued in self._queued.values() for alarm in queued}
         in_play.update(
             alarm.id
-            for other in self.active_sessions()
+            for other in self._ring_sessions()
             if other is not session
             for alarm in other.alarms
         )
@@ -914,8 +954,28 @@ class AlarmManager:
                     alarm.skipped_occurrence = None
                     changed = True
                 was_waiting, alarm.waiting = alarm.waiting, None
+                if self.device.awaiting(alarm.id) and alarm.last_fired is None:
+                    self.device.forget(alarm.id)  # rescheduled since its satellite rang it
                 if not alarm.enabled:
                     waiting_changed |= was_waiting is not None
+                    continue
+                if self.device.holds(alarm):
+                    # Its satellite rings it, also while offline or late: nothing to
+                    # announce, to wait for or to report as missed here.
+                    waiting_changed |= was_waiting is not None
+                    occurrence = alarm.next_occurrence(alarm.pending_after())
+                    rang: datetime | None = None
+                    while occurrence is not None and occurrence <= now:
+                        rang, occurrence = occurrence, alarm.next_occurrence(occurrence)
+                    if rang is not None:
+                        alarm.last_fired = rang
+                        self.device.rang(alarm, rang)
+                        changed = True
+                    if occurrence is None:
+                        if not alarm.is_recurring and not self.device.awaiting(alarm.id):
+                            expired.append(alarm)
+                    elif next_time is None or occurrence < next_time:
+                        next_time = occurrence
                     continue
                 occurrence = alarm.next_occurrence(alarm.pending_after())
                 while occurrence is not None and occurrence < missed_before:
@@ -927,7 +987,7 @@ class AlarmManager:
                     occurrence = alarm.next_occurrence(occurrence)
                 if occurrence is None:
                     waiting_changed |= was_waiting is not None
-                    if not alarm.is_recurring:
+                    if not alarm.is_recurring and not self.device.awaiting(alarm.id):
                         expired.append(alarm)
                     continue
                 if occurrence <= now and self._satellite_offline(alarm.target):
