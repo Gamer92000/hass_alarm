@@ -74,6 +74,7 @@ automatically. No extra configuration is needed. Examples:
 | "Set an alarm for 7 on weekdays called work" | Repeating alarm Mon–Fri. |
 | "Set an alarm for 8 tomorrow in the bedroom" | Target another satellite by name or area. |
 | "Remind me at 5 pm to call mom" | Spoken reminder. |
+| "Remind me to check the oven in 20 minutes" / "Wake me in half an hour" | Rings that many minutes from now, rounded up to the minute. A plain "timer for 10 minutes" stays a Home Assistant timer. |
 | "Skip tomorrow's alarm" / "Don't wake me tomorrow" | Skips only the next occurrence (all alarms of that wake-up if you have several). |
 | "Move my work alarm to 6:45" / "Disable all my alarms" | Updates the alarm(s). |
 | "What alarms do I have?" | Lists everything with the next ring time. |
@@ -110,7 +111,9 @@ three minutes after an alarm stopped (on the satellite it names, if it names one
 answered locally ("… was stopped on the device 2 seconds ago"), so the agent cannot take
 it as disabling that alarm. The hand-off only helps when
 the agent can control Home Assistant (its Assist API is on); an agent without the alarm
-tools can only answer in words and might claim an alarm it did not set.
+tools can only answer in words and might claim an alarm it did not set. A sentence with a
+duration ("wake me up in 20 minutes") passes it as `in_minutes`. Custom sentences win ties
+against the built-in ones, so such a sentence also keeps the phrase from starting a timer.
 
 ### Stopping an alarm on the device
 

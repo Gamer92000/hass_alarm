@@ -233,6 +233,35 @@ async def test_bare_hour_filter_is_exact_without_the_option(
     assert response.response_type == intent.IntentResponseType.ERROR
 
 
+async def test_set_in_minutes(hass: HomeAssistant, ready, satellites) -> None:
+    kitchen = satellites["kitchen"]["device_id"]
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=20)
+    assert response.response_type == intent.IntentResponseType.ACTION_DONE
+    assert speech(response).startswith("Created one-time alarm at 10:20")
+    assert "today at 10:20 (in 20 minutes)" in speech(response)
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=900, message="take the bread out")
+    alarm = ready.get_alarm(response.speech_slots["alarm_id"])
+    assert alarm.is_reminder
+    assert alarm.time == time(1, 0)
+    assert alarm.date.isoformat() == "2026-09-08"
+
+
+async def test_set_in_minutes_errors(hass: HomeAssistant, ready, satellites) -> None:
+    kitchen = satellites["kitchen"]["device_id"]
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=20, time="07:00")
+    assert response.response_type == intent.IntentResponseType.ERROR
+    assert speech(response) == (
+        "A ring in a number of minutes from now takes no time, date or weekdays."
+    )
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=20, weekdays="weekdays")
+    assert "takes no time, date or weekdays" in speech(response)
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=0)
+    assert speech(response) == "'0' is not a number of minutes"
+    response = await handle(hass, INTENT_SET, kitchen)
+    assert speech(response) == "Give a time, or in how many minutes it should ring."
+    assert ready.sorted_alarms() == []
+
+
 async def test_list_delete_and_ambiguity(hass: HomeAssistant, ready, satellites) -> None:
     kitchen = satellites["kitchen"]["device_id"]
     bedroom = satellites["bedroom"]["device_id"]
