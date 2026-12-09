@@ -27,6 +27,7 @@ CONF_ALARM_VOLUME: Final = "alarm_volume"  # percent, optional
 CONF_DEFAULT_SOUND: Final = "default_sound"  # url / media-source id, "" = built-in
 CONF_REMINDER_REPEATS: Final = "reminder_repeats"
 CONF_REMINDER_INTERVAL: Final = "reminder_interval"  # seconds
+CONF_REMINDER_RINGS: Final = "reminder_rings"  # ring like an alarm between repeats
 CONF_MISSED_GRACE: Final = "missed_grace"  # seconds
 CONF_DEVICE_STOP_PAUSE: Final = "device_stop_pause"  # seconds, 0 = dismiss
 # A time said without morning or evening ("at 8") rings at whichever of 08:00 and 20:00
@@ -39,6 +40,7 @@ DEFAULT_RAMP_START: Final = 10
 DEFAULT_RAMP_CURVE: Final = (0.42, 0.0, 0.58, 1.0)  # CSS "ease-in-out"
 DEFAULT_REMINDER_REPEATS: Final = 3
 DEFAULT_REMINDER_INTERVAL: Final = 60
+DEFAULT_REMINDER_RINGS: Final = False
 DEFAULT_MISSED_GRACE: Final = 600
 DEFAULT_DEVICE_STOP_PAUSE: Final = 0
 DEFAULT_TWELVE_HOUR: Final = False
