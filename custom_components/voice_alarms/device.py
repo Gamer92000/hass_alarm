@@ -49,7 +49,7 @@ from .const import (
     DEVICE_STORAGE_VERSION,
     KIND_ALARM,
 )
-from .i18n import default_language, tr
+from .i18n import LocalizedError, default_language, tr
 from .models import Alarm
 from .targets import Target, get_target_for_device
 
@@ -154,6 +154,15 @@ class HoldingDevice:
         return f"{self.node}_{name}"
 
 
+@dataclass(frozen=True, slots=True)
+class _Carried:
+    """When and with which schedule an alarm was sent to a device."""
+
+    rev: int  # the first revision that carried it with this schedule
+    schedule: str  # what decides when it rings (_schedule)
+    at: datetime  # when that revision was sent: the device rings occurrences after it
+
+
 @dataclass
 class _DeviceRecord:
     """What is remembered of one device (stored, keyed by device id)."""
@@ -161,8 +170,8 @@ class _DeviceRecord:
     rev: int = 0  # the last revision sent
     applied: int | None = None  # the last revision the device reported applied
     known: bool = False  # it showed a version 1 report once
-    # Per alarm: the first revision that carried it as it is now, and how it was sent.
-    carried: dict[str, tuple[int, str]] = field(default_factory=dict)
+    # Per alarm: how the device was last sent it.
+    carried: dict[str, _Carried] = field(default_factory=dict)
     # Per alarm: the occurrence a skip_next: true that was sent stood for.
     skips: dict[str, datetime] = field(default_factory=dict)
 
@@ -171,7 +180,10 @@ class _DeviceRecord:
             "rev": self.rev,
             "applied": self.applied,
             "known": self.known,
-            "carried": {key: list(value) for key, value in self.carried.items()},
+            "carried": {
+                key: [value.rev, value.schedule, value.at.isoformat()]
+                for key, value in self.carried.items()
+            },
             "skips": {key: value.isoformat() for key, value in self.skips.items()},
         }
 
@@ -186,7 +198,12 @@ class _DeviceRecord:
             applied=data.get("applied"),
             known=bool(data.get("known")),
             carried={
-                key: (int(value[0]), str(value[1]))
+                key: _Carried(
+                    int(value[0]),
+                    str(value[1]),
+                    (dt_util.parse_datetime(value[2]) if len(value) > 2 else None)
+                    or REVISION_EPOCH,
+                )
                 for key, value in (data.get("carried") or {}).items()
             },
             skips=skips,
@@ -212,6 +229,8 @@ class DeviceRingSession:
         self.label = tr(default_language(), "label_alarm")
         self.started = dt_util.utcnow()
         self.state = "ringing"
+        # True while a dismiss or snooze is on its way to the device, and once the ring is
+        # over. Not in between: a ring that goes on can be dismissed again.
         self.dismissed = False
         self.dismissed_by: str | None = None
         self.finished_at: datetime | None = None
@@ -248,9 +267,7 @@ class DeviceRingSession:
         """Dismiss the ring on the device."""
         if self.dismissed or not self.active:
             return
-        self.dismissed = True
-        self.dismissed_by = by
-        self._devices.call_later(self, SERVICE_DISMISS)
+        self._devices.dismiss_later(self, by)
 
     async def wait_finished(self, timeout: float | None = None) -> None:
         """Nothing runs here: the device rings."""
@@ -292,6 +309,8 @@ class DeviceAlarms:
         self._failed: dict[str, str] = {}
         self._errors: dict[str, str | None] = {}
         self._sessions: dict[str, DeviceRingSession] = {}  # by satellite entity id
+        # Occurrences Home Assistant rang because the device's clock was not set: id -> time.
+        self._rung_here: dict[str, datetime] = {}
         self._force: set[str] = set()
         self._clearing: set[str] = set()  # device ids whose list is being emptied
         # Labels of once alarms removed after their ring, for the device's late reports.
@@ -494,18 +513,53 @@ class DeviceAlarms:
 
     # -------------------------------------------------------------- held
 
-    def holds(self, alarm: Alarm) -> bool:
-        """Whether the satellite holds the alarm as it is now (it rings it itself)."""
+    def holds(self, alarm: Alarm, occurrence: datetime | None = None) -> bool:
+        """Whether the satellite holds the alarm as it is now (it rings it itself).
+
+        With ``occurrence``: whether it rings that one. When in doubt it does not, as an
+        alarm that rings twice is better than one that does not ring.
+        """
         if alarm.kind != KIND_ALARM or not self.enabled:
             return False
         device = self.device_for(alarm.target)
         if device is None:
             return False
+        report = self._reports.get(device.device_id)
+        if report is not None and not report.clock:
+            return False  # connected, but it does not know the time: nothing rings there
         record = self._records.get(device.device_id)
         if record is None or record.applied is None:
             return False
         carried = record.carried.get(alarm.id)
-        return carried is not None and record.applied >= carried[0]
+        if (
+            carried is None
+            or record.applied < carried.rev
+            or carried.schedule != _schedule(self._entry(alarm, False))
+        ):
+            return False  # not taken, or changed since (offline, or the sync failed)
+        if occurrence is None:
+            return True
+        if occurrence < carried.at:
+            return False  # before the device got it: it only rings later ones
+        # A skip undone here that the device still has. (One that is past the grace was
+        # not undone but forgotten.)
+        return (
+            record.skips.get(alarm.id) != occurrence
+            or alarm.skipped_occurrence == occurrence
+            or occurrence < self.manager.missed_before(dt_util.utcnow())
+        )
+
+    @callback
+    def rung_here(self, alarm: Alarm, occurrence: datetime) -> None:
+        """Home Assistant rings ``occurrence``.
+
+        A device whose clock is not set yet would ring it as well once it is (within its
+        10 minutes): it is told to skip it. (A one-time alarm leaves its list anyway.)
+        """
+        device = self.device_for(alarm.target)
+        report = self._reports.get(device.device_id) if device else None
+        if alarm.is_recurring and report is not None and not report.clock:
+            self._rung_here[alarm.id] = occurrence
 
     def awaiting(self, alarm_id: str) -> bool:
         """A once alarm the device rang, kept until the device reports its ring over."""
@@ -527,7 +581,8 @@ class DeviceAlarms:
 
     @callback
     def forget(self, alarm_id: str) -> None:
-        """The alarm is gone."""
+        """The alarm is gone or rescheduled."""
+        self._rung_here.pop(alarm_id, None)
         if self._awaiting.pop(alarm_id, None) is not None:
             self._save()
 
@@ -725,13 +780,33 @@ class DeviceAlarms:
         return [s for s in self._sessions.values() if s.active]
 
     @callback
-    def call_later(self, session: DeviceRingSession, service: str) -> None:
-        """Call ``service`` of the session's device in the background."""
+    def dismiss_later(self, session: DeviceRingSession, by: str) -> None:
+        """Dismiss the ring on the session's device in the background."""
+        self.hass.async_create_task(self._stop_ring(session, SERVICE_DISMISS, by))
+
+    async def async_dismiss(self, session: DeviceRingSession, by: str) -> None:
+        """Dismiss the ring on the device; raises when the device cannot be told."""
+        if not await self._stop_ring(session, SERVICE_DISMISS, by):
+            raise LocalizedError("err_satellite_unreachable", name=session.target.display)
+
+    async def _stop_ring(self, session: DeviceRingSession, service: str, by: str) -> bool:
+        """Call ``service`` of the session's device; False if that failed."""
         device = self._devices.get(session.target.entity_id)
         if device is None:
             _LOGGER.warning("Cannot reach %s to stop its alarm", session.target.display)
-            return
-        self.hass.async_create_task(self._call(device, service))
+            return False
+        session.dismissed = True
+        session.dismissed_by = by
+        done = False
+        try:
+            done = await self._call(device, service)
+        finally:
+            if session.active:
+                # Still ringing as far as the device reported: it can be tried again.
+                session.dismissed = False
+                if not done:
+                    session.dismissed_by = None
+        return done
 
     async def _call(self, device: HoldingDevice, service: str, **data: Any) -> bool:
         try:
@@ -747,11 +822,10 @@ class DeviceAlarms:
         """Snooze the ring on the device for the alarm's own snooze length.
 
         Returns an alarm that is not stored, only telling when it rings again: the
-        snooze is the device's.
+        snooze is the device's. Raises when the device cannot be told.
         """
-        session.dismissed = True
-        session.dismissed_by = "snooze"
-        self.call_later(session, SERVICE_SNOOZE)
+        if not await self._stop_ring(session, SERVICE_SNOOZE, "snooze"):
+            raise LocalizedError("err_satellite_unreachable", name=session.target.display)
         when = dt_util.as_local(dt_util.utcnow() + timedelta(seconds=DEVICE_SNOOZE_SECONDS))
         base = session.alarms[0] if session.alarms else None
         snoozed = Alarm(
@@ -817,6 +891,7 @@ class DeviceAlarms:
                 for entry in entries
             ]
             if not await self._send(device, record, first, {}):
+                self._failed[device.device_id] = key
                 return
         await self._send(device, record, entries, skips)
 
@@ -834,20 +909,45 @@ class DeviceAlarms:
             {"v": PROTOCOL_VERSION, "alarms": entries}, separators=(",", ":"), ensure_ascii=False
         )
         record.rev = revision
+        # Remembered before the call: one that fails may still have reached the device, and
+        # what the device then holds is told by the revision it reports.
+        carried: dict[str, _Carried] = {}
+        for entry in entries:
+            alarm_id = entry["id"]
+            schedule = _schedule(entry)
+            before = record.carried.get(alarm_id)
+            skipped = record.skips.get(alarm_id)
+            unskipped = skipped is not None and skipped > now and skips.get(alarm_id) != skipped
+            if before is None or before.schedule != schedule:
+                carried[alarm_id] = _Carried(revision, schedule, now)
+            elif record.applied is None or record.applied < before.rev:
+                carried[alarm_id] = _Carried(revision, schedule, now)  # not taken yet
+            elif unskipped:
+                # Held only once the device knows; it keeps the alarm's state meanwhile.
+                carried[alarm_id] = _Carried(revision, schedule, before.at)
+            else:
+                carried[alarm_id] = before
+        # Alarms no longer in the list may be gone from the device or not: not held, but
+        # remembered (a list that is to be emptied is tried again).
+        dropped = {
+            alarm_id: _Carried(revision, "", now)
+            for alarm_id in record.carried
+            if alarm_id not in carried
+        }
+        record.carried = {**dropped, **carried}
+        # Likewise a skip the device may have got.
+        record.skips = {**record.skips, **skips}
         self._save()
         _LOGGER.debug(
             "Sending %s alarm(s) to %s, revision %s", len(entries), device.target, revision
         )
         if not await self._call(device, SERVICE_SYNC, revision=revision, alarms=payload):
             self._failed[device.device_id] = _sent_key(entries, skips)
+            # Which list the device has is not known: going back to the one before is sent.
+            self._sent.pop(device.device_id, None)
             return False
         self._failed.pop(device.device_id, None)
         self._sent[device.device_id] = _sent_key(entries, skips)
-        carried: dict[str, tuple[int, str]] = {}
-        for entry in entries:
-            sent = _dump(entry)
-            before = record.carried.get(entry["id"])
-            carried[entry["id"]] = before if before and before[1] == sent else (revision, sent)
         record.carried = carried
         record.skips = dict(skips)
         self._save()
@@ -869,7 +969,7 @@ class DeviceAlarms:
         size = len(_dump({"v": PROTOCOL_VERSION, "alarms": []}))
         left_out = 0
         for alarm in alarms:
-            skip = self._skip(alarm, record, now)
+            skip = self._skip(alarm, record, now, self._rung_here.get(alarm.id))
             entry = self._entry(alarm, skip is not None)
             grown = len(_dump(entry).encode()) + (1 if entries else 0)
             if len(entries) >= MAX_ALARMS or size + grown > MAX_LIST_BYTES:
@@ -890,7 +990,9 @@ class DeviceAlarms:
         return entries, skips
 
     @staticmethod
-    def _skip(alarm: Alarm, record: _DeviceRecord, now: datetime) -> datetime | None:
+    def _skip(
+        alarm: Alarm, record: _DeviceRecord, now: datetime, rung_here: datetime | None
+    ) -> datetime | None:
         """The occurrence the device should still skip, if any (device-alarms.md 2.5).
 
         A skip stays true until SKIP_SETTLE after its occurrence, also after Home
@@ -900,6 +1002,12 @@ class DeviceAlarms:
             return None
         if alarm.skipped_occurrence is not None and alarm.skipped_occurrence > now - SKIP_SETTLE:
             return alarm.skipped_occurrence
+        if (
+            rung_here is not None
+            and rung_here > now - SKIP_SETTLE
+            and alarm.last_fired == rung_here  # not rescheduled since
+        ):
+            return rung_here
         sent = record.skips.get(alarm.id)
         if (
             sent is not None
@@ -978,6 +1086,15 @@ def _esphome_service(event_data: dict[str, Any]) -> bool:
 def _sent_key(entries: list[dict[str, Any]], skips: dict[str, datetime]) -> str:
     """What a sync sent: the list, and which occurrence each skip_next stood for."""
     return _dump([entries, {key: value.isoformat() for key, value in skips.items()}])
+
+
+def _schedule(entry: dict[str, Any]) -> str:
+    """What of a list entry decides when the device rings it.
+
+    Not its label, volume and so on: an alarm whose new label did not reach the device
+    still rings there on time. ``skip_next`` is looked at per occurrence.
+    """
+    return _dump([entry["time"], entry["days"], entry.get("date"), entry["enabled"]])
 
 
 def _dump(value: Any) -> str:

@@ -808,7 +808,10 @@ class AlarmManager:
         )
         # Check before stopping the ring, so a failing snooze leaves it ringing.
         self._validate(alarm, dt_util.utcnow())
-        session.dismiss(by="snooze")
+        if isinstance(session, DeviceRingSession):
+            await self.device.async_dismiss(session, by="snooze")
+        else:
+            session.dismiss(by="snooze")
         return await self.async_add_alarm(alarm)
 
     @callback
@@ -925,6 +928,11 @@ class AlarmManager:
         self._unsub_timer = None
         await self._process()
 
+    def missed_before(self, now: datetime) -> datetime:
+        """Occurrences before this are too late to ring."""
+        # Checked a moment after its time, an alarm is on time even with no grace.
+        return now - self.missed_grace - timedelta(seconds=ON_TIME_SECONDS)
+
     async def _process(self) -> None:
         """Fire due alarms and schedule the next wake-up."""
         # Config entries are not unloaded on shutdown, so the timer still runs while Home
@@ -937,8 +945,7 @@ class AlarmManager:
             self._cancel_waiting()
             now = dt_util.utcnow()
             grace = self.missed_grace
-            # Checked a moment after its time, an alarm is on time even with no grace.
-            missed_before = now - grace - timedelta(seconds=ON_TIME_SECONDS)
+            missed_before = self.missed_before(now)
             due: list[tuple[Alarm, datetime]] = []
             expired: list[Alarm] = []
             offline: set[str] = set()
@@ -959,32 +966,24 @@ class AlarmManager:
                 if not alarm.enabled:
                     waiting_changed |= was_waiting is not None
                     continue
-                if self.device.holds(alarm):
-                    # Its satellite rings it, also while offline or late: nothing to
-                    # announce, to wait for or to report as missed here.
-                    waiting_changed |= was_waiting is not None
-                    occurrence = alarm.next_occurrence(alarm.pending_after())
-                    rang: datetime | None = None
-                    while occurrence is not None and occurrence <= now:
-                        rang, occurrence = occurrence, alarm.next_occurrence(occurrence)
-                    if rang is not None:
-                        alarm.last_fired = rang
-                        self.device.rang(alarm, rang)
-                        changed = True
-                    if occurrence is None:
-                        if not alarm.is_recurring and not self.device.awaiting(alarm.id):
-                            expired.append(alarm)
-                    elif next_time is None or occurrence < next_time:
-                        next_time = occurrence
-                    continue
                 occurrence = alarm.next_occurrence(alarm.pending_after())
-                while occurrence is not None and occurrence < missed_before:
-                    _LOGGER.warning(
-                        "Missed %s '%s' scheduled %s", alarm.kind, alarm.label, occurrence
-                    )
+                rang: datetime | None = None
+                while occurrence is not None and occurrence <= now:
+                    if self.device.holds(alarm, occurrence):
+                        # Its satellite rings it, also while offline or late: nothing to
+                        # announce, to wait for or to report as missed here.
+                        rang = occurrence
+                    elif occurrence < missed_before:
+                        _LOGGER.warning(
+                            "Missed %s '%s' scheduled %s", alarm.kind, alarm.label, occurrence
+                        )
+                    else:
+                        break
                     alarm.last_fired = occurrence
                     changed = True
                     occurrence = alarm.next_occurrence(occurrence)
+                if rang is not None:
+                    self.device.rang(alarm, rang)
                 if occurrence is None:
                     waiting_changed |= was_waiting is not None
                     if not alarm.is_recurring and not self.device.awaiting(alarm.id):
@@ -1058,6 +1057,7 @@ class AlarmManager:
         else:
             _LOGGER.info("Ringing %s '%s' on %s", alarm.kind, alarm.label, target.display)
             self._fired_from[alarm.id] = (previous, occurrence)
+            self.device.rung_here(alarm, occurrence)
             await self.async_ring(
                 target,
                 alarm=alarm,

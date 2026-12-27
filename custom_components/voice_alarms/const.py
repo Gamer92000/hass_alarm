@@ -47,7 +47,7 @@ DEFAULT_REMINDER_INTERVAL: Final = 60
 DEFAULT_MISSED_GRACE: Final = 600
 DEFAULT_DEVICE_STOP_PAUSE: Final = 0
 DEFAULT_TWELVE_HOUR: Final = False
-DEFAULT_DEVICE_ALARMS: Final = True
+DEFAULT_DEVICE_ALARMS: Final = False
 # The snooze service's default, and the snooze satellites that keep alarms are given.
 DEFAULT_SNOOZE_MINUTES: Final = 9
 DEFAULT_TEST_DURATION: Final = 20

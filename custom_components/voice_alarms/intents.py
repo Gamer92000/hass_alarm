@@ -1060,9 +1060,6 @@ class DismissIntent(_VoiceAlarmIntent):
             response.async_set_speech_slots({"snoozed": [a.id for a in created]})
             return
 
-        await self.manager.async_dismiss(
-            None if len(sessions) > 1 else sessions[0].target.entity_id
-        )
         for session in sessions:
             session.dismiss(by="user")
         response.async_set_speech(

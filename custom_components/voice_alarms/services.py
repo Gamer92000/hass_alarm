@@ -228,7 +228,7 @@ def async_register_services(hass: HomeAssistant, manager: AlarmManager) -> None:
             raise _error("err_nothing_ringing")
         try:
             created = [await manager.async_snooze(s, call.data[ATTR_MINUTES]) for s in sessions]
-        except AlarmError as err:
+        except LocalizedError as err:  # AlarmError, or its satellite cannot be reached
             raise _wrap(err) from err
         return {"alarms": [a.public_dict() for a in created]}
 

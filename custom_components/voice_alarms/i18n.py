@@ -236,6 +236,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "err_skip_not_recurring": (
             "Only repeating alarms can skip an occurrence; delete it instead"
         ),
+        "err_satellite_unreachable": "Could not reach {name}: its alarm is still ringing",
         "err_snooze_minutes": "Snooze must be between 1 minute and 24 hours",
         "err_invalid_sound": (
             "'{sound}' is not a valid sound: use an http(s) URL, a path starting with / "
@@ -394,6 +395,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "err_skip_not_recurring": (
             "Nur wiederkehrende Wecker können einen Termin überspringen; lösche ihn stattdessen"
         ),
+        "err_satellite_unreachable": "{name} ist nicht erreichbar: der Wecker klingelt weiter",
         "err_snooze_minutes": "Schlummern muss zwischen 1 Minute und 24 Stunden dauern",
         "err_invalid_sound": (
             "'{sound}' ist kein gültiger Klang: verwende eine http(s)-URL, einen Pfad, der "
@@ -549,6 +551,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "err_skip_not_recurring": (
             "Só alarmes recorrentes podem pular um toque; apague este em vez disso"
         ),
+        "err_satellite_unreachable": "Não foi possível contatar {name}: o alarme continua tocando",
         "err_snooze_minutes": "A soneca deve durar entre 1 minuto e 24 horas",
         "err_invalid_sound": (
             "'{sound}' não é um som válido: use uma URL http(s), um caminho começando com / "

@@ -11,7 +11,7 @@ implement it.
   (`components/voice_alarms`, with Home Assistant Voice PE's firmware as an example). hassmic
   (Amazon Echos) implements it too.
 * **Home Assistant side:** `custom_components/voice_alarms/device.py`, switched on by the option
-  *Satellites that can keep alarms ring them themselves* (on by default).
+  *Satellites that can keep alarms ring them themselves* (off by default).
 
 It is written at the level of the ESPHome native API, so that a device that is not built with
 ESPHome but speaks that API can implement it too.
@@ -168,7 +168,8 @@ therefore send `skip_next: false` once the skipped occurrence has passed, and be
 for the next skip. A skipped occurrence sends no event.
 
 **What Voice Alarms does.** It sends `true` while the alarm's skipped occurrence is ahead, and
-for 11 minutes after it: a device that notices the occurrence late (its clock set within the 10
+for 11 minutes after it (also for an occurrence Home Assistant rang because the device's clock
+was not set, see 5): a device that notices the occurrence late (its clock set within the 10
 minutes of 3.1) must still find the skip. Then it sends `false`. A new skip asked within those
 11 minutes goes out as a sync with `false` followed by one with `true`.
 
@@ -231,9 +232,16 @@ stop* does not apply to alarms a satellite rings itself.
 1. **Held.** An alarm is held by the device once the device's sensor shows `rev` >= the
    revision of a sync that contained it as it is now. From then on the device rings it and Home
    Assistant MUST NOT also announce it on that satellite. Until then (the device unreachable,
-   an older firmware, a refusal) Home Assistant rings it the usual way.
-   *Voice Alarms* remembers, per device, the first revision that carried each alarm in its
-   current form and the last revision the device reported. A held alarm is not announced, not
+   an older firmware, a refusal) Home Assistant rings it the usual way. The exception is a
+   device that is connected and reports `clock` `false`: it rings nothing, so Home Assistant
+   SHOULD ring what comes due, and then MUST keep the device from ringing the same occurrence
+   when its clock is set within the grace of 3.1 (`skip_next` for a repeating alarm, a list
+   without it for a once alarm).
+   *Voice Alarms* remembers, per device, the first revision that carried each alarm with its
+   current `time`, `days`, `date` and `enabled`, when it was sent, and the last revision the
+   device reported. An alarm changed since (the device offline, or the call failed) is not held,
+   nor is an occurrence from before the device got the alarm, nor one whose skip was undone
+   without the device knowing. A held alarm is not announced, not
    waited for while the satellite is offline, and not reported as missed by Home Assistant: the
    device rings it, or reports it missed.
 2. **Revisions** MUST increase with every change of the list and survive a restart of Home
