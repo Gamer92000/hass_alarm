@@ -45,6 +45,7 @@ DEFAULT_TWELVE_HOUR: Final = False
 DEFAULT_TEST_DURATION: Final = 20
 MAX_ALARM_DURATION: Final = 86400  # seconds
 MAX_SNOOZE_MINUTES: Final = 1440
+MAX_IN_MINUTES: Final = 7 * 1440  # an alarm set "in ... minutes"; later ones take a date
 # How long a new session waits for the one it interrupts to go quiet.
 SUPERSEDE_TIMEOUT: Final = 5.0
 

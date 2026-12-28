@@ -28,6 +28,7 @@ from .const import (
     INTENT_UPDATE,
     KIND_ALARM,
     KIND_REMINDER,
+    MAX_IN_MINUTES,
     RECENTLY_DISMISSED_SECONDS,
     WEEKDAY_CODES,
 )
@@ -347,7 +348,8 @@ class SetAlarmIntent(_VoiceAlarmIntent):
         vol.Optional(
             "in_minutes",
             description="Instead of a time: ring this many minutes from now ('in 20 minutes' "
-            "is 20, 'in 2 hours' is 120). Leave out time, date and weekdays.",
+            "is 20, 'in 2 hours' is 120), at most 7 days (10080). Leave out time, date and "
+            "weekdays.",
         ): vol.Coerce(int),
         vol.Optional("date", description=DATE_HELP): cv.string,
         vol.Optional("weekdays", description=WEEKDAYS_HELP): vol.Any(cv.string, [cv.string]),
@@ -377,7 +379,10 @@ class SetAlarmIntent(_VoiceAlarmIntent):
         if in_minutes is not None:
             if time_text or date_text or weekdays:
                 raise IntentFailed("err_minutes_alone")
-            ring_at = minutes_from_now(parse_minutes(in_minutes), now)
+            minutes = parse_minutes(in_minutes)
+            if minutes > MAX_IN_MINUTES:
+                raise IntentFailed("err_minutes_too_many")
+            ring_at = minutes_from_now(minutes, now)
             at, on_date = ring_at.time(), ring_at.date()
         elif time_text is None:
             raise IntentFailed("err_no_time")

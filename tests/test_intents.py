@@ -262,6 +262,23 @@ async def test_set_in_minutes_errors(hass: HomeAssistant, ready, satellites) -> 
     assert ready.sorted_alarms() == []
 
 
+async def test_set_in_minutes_limit(hass: HomeAssistant, ready, satellites) -> None:
+    kitchen = satellites["kitchen"]["device_id"]
+    # 1e12 minutes is more than a timedelta holds.
+    for minutes in (10081, 1e12):
+        response = await handle(hass, INTENT_SET, kitchen, in_minutes=minutes)
+        assert response.response_type == intent.IntentResponseType.ERROR
+        assert response.error_code == intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+        assert speech(response) == (
+            "That is more than 7 days from now. Give a date and a time instead."
+        )
+    assert ready.sorted_alarms() == []
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=10080)
+    assert response.response_type == intent.IntentResponseType.ACTION_DONE
+    alarm = ready.get_alarm(response.speech_slots["alarm_id"])
+    assert (alarm.date.isoformat(), alarm.time) == ("2026-09-14", time(10, 0))
+
+
 async def test_list_delete_and_ambiguity(hass: HomeAssistant, ready, satellites) -> None:
     kitchen = satellites["kitchen"]["device_id"]
     bedroom = satellites["bedroom"]["device_id"]
