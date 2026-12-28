@@ -10,7 +10,9 @@ import pytest
 from custom_components.voice_alarms.models import (
     Alarm,
     ParseError,
+    minutes_from_now,
     parse_date,
+    parse_minutes,
     parse_time,
     parse_twelve_hour,
     parse_weekdays,
@@ -93,6 +95,26 @@ def test_parse_time_invalid(text) -> None:
 )
 def test_parse_twelve_hour(text, expected) -> None:
     assert parse_twelve_hour(text) == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [(20, 20), ("20", 20), (120.0, 120), (" 5 ", 5)])
+def test_parse_minutes(value, expected) -> None:
+    assert parse_minutes(value) == expected
+
+
+@pytest.mark.parametrize("value", [0, -5, 1.5, "abc", "", None, True])
+def test_parse_minutes_invalid(value) -> None:
+    with pytest.raises(ParseError):
+        parse_minutes(value)
+
+
+def test_minutes_from_now_rounds_up_to_the_minute() -> None:
+    now = datetime(2026, 9, 7, 10, 0, tzinfo=TZ)
+    assert minutes_from_now(20, now) == datetime(2026, 9, 7, 10, 20, tzinfo=TZ)
+    assert minutes_from_now(20, now.replace(second=40)) == datetime(2026, 9, 7, 10, 21, tzinfo=TZ)
+    late = datetime(2026, 9, 7, 23, 50, tzinfo=TZ)
+    assert minutes_from_now(30, late) == datetime(2026, 9, 8, 0, 20, tzinfo=TZ)
+    assert minutes_from_now(30, late.astimezone(dt_util.UTC)).tzinfo == TZ
 
 
 @pytest.mark.parametrize(

@@ -68,6 +68,26 @@ async def test_set_alarm_is_handled_locally(hass: HomeAssistant, ready, satellit
     assert alarm.time == time(7, 30)
 
 
+@pytest.mark.parametrize(
+    ("text", "at", "message"),
+    [
+        ("wake me up in 20 minutes", time(10, 20), None),
+        # A range list with a multiplier hands over a float: 2 hours is 120.0.
+        ("remind me to call mom in 2 hours", time(12, 0), "call mom"),
+    ],
+)
+async def test_set_in_minutes_is_handled_locally(
+    hass: HomeAssistant, ready, satellites, text: str, at: time, message: str | None
+) -> None:
+    response = await handle_locally(hass, text, satellites)
+    assert response is not None
+    assert response.response_type == intent.IntentResponseType.ACTION_DONE, response.speech
+    alarm = ready.get_alarm(response.speech_slots["alarm_id"])
+    assert alarm.time == at
+    assert alarm.next_pending(START).date().isoformat() == "2026-09-07"
+    assert alarm.message == message
+
+
 async def test_unparsable_time_goes_to_the_agent(hass: HomeAssistant, ready, satellites) -> None:
     # The sentence caught it as a time, but only the LLM can make sense of it.
     assert await handle_locally(hass, "wake me up at seven-ish", satellites) is None

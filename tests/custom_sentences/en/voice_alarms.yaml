@@ -5,6 +5,8 @@ intents:
     data:
       - sentences:
           - "wake me [up] at {time}"
+          - "wake me [up] in {minutes:in_minutes} minutes"
+          - "remind me to {message} in {hours:in_minutes} hours"
   VoiceAlarmDismiss:
     data:
       - sentences:
@@ -18,3 +20,14 @@ lists:
     wildcard: true
   target:
     wildcard: true
+  message:
+    wildcard: true
+  minutes:
+    range:
+      from: 1
+      to: 1440
+  hours:
+    range:
+      from: 1
+      to: 24
+      multiplier: 60

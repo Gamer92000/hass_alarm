@@ -410,6 +410,10 @@ async def test_errors_portuguese(hass: HomeAssistant, ready, satellites) -> None
     assert speech(response) == "Nada está tocando agora."
     response = await handle(hass, INTENT_SET, kitchen, time="abc")
     assert speech(response) == "'abc' não é um horário válido, use HH:MM no formato 24 horas"
+    response = await handle(hass, INTENT_SET, kitchen, in_minutes=20, date="amanhã")
+    assert speech(response) == (
+        "Um alarme daqui a alguns minutos não leva horário, data nem dias da semana."
+    )
     response = await handle(hass, INTENT_SET, kitchen, time="09:00", date="hoje")
     assert speech(response) == "Esse horário já passou"
     response = await handle(hass, INTENT_SET, kitchen, time="09:00", target="Garagem")
