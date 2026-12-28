@@ -348,8 +348,8 @@ class SetAlarmIntent(_VoiceAlarmIntent):
         vol.Optional(
             "in_minutes",
             description="Instead of a time: ring this many minutes from now ('in 20 minutes' "
-            "is 20, 'in 2 hours' is 120), at most 7 days (10080). Leave out time, date and "
-            "weekdays.",
+            "is 20, 'in 2 hours' is 120), at most 10 years. Leave out time, date and "
+            "weekdays. For weeks, months or years from now give a date and a time instead.",
         ): vol.Coerce(int),
         vol.Optional("date", description=DATE_HELP): cv.string,
         vol.Optional("weekdays", description=WEEKDAYS_HELP): vol.Any(cv.string, [cv.string]),

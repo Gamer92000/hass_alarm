@@ -174,7 +174,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
             "A ring in a number of minutes from now takes no time, date or weekdays."
         ),
         "err_minutes_too_many": (
-            "That is more than 7 days from now. Give a date and a time instead."
+            "That is more than 10 years from now. Give a date and a time instead."
         ),
         "created": "Created {alarm}.",
         "repeats_once": "once",
@@ -339,7 +339,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
             "Ein Wecker in einigen Minuten braucht keine Uhrzeit, kein Datum und keine Wochentage."
         ),
         "err_minutes_too_many": (
-            "Das ist erst in mehr als 7 Tagen. Gib stattdessen ein Datum und eine Uhrzeit an."
+            "Das ist erst in mehr als 10 Jahren. Gib stattdessen ein Datum und eine Uhrzeit an."
         ),
         "created": "Erstellt: {alarm}.",
         "repeats_once": "einmalig",
@@ -502,7 +502,7 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
             "Um alarme daqui a alguns minutos não leva horário, data nem dias da semana."
         ),
         "err_minutes_too_many": (
-            "Isso é daqui a mais de 7 dias. Diga uma data e um horário em vez disso."
+            "Isso é daqui a mais de 10 anos. Diga uma data e um horário em vez disso."
         ),
         "created": "Criado: {alarm}.",
         "repeats_once": "uma vez",
