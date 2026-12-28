@@ -31,6 +31,7 @@ from .const import (
     ATTR_TIME,
     ATTR_UNDO,
     ATTR_WEEKDAYS,
+    DEFAULT_SNOOZE_MINUTES,
     DEFAULT_TEST_DURATION,
     DOMAIN,
     KIND_ALARM,
@@ -101,7 +102,7 @@ DISMISS_SCHEMA = vol.Schema({vol.Optional(ATTR_TARGET): _TARGET})
 SNOOZE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_TARGET): _TARGET,
-        vol.Optional(ATTR_MINUTES, default=9): vol.All(
+        vol.Optional(ATTR_MINUTES, default=DEFAULT_SNOOZE_MINUTES): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=MAX_SNOOZE_MINUTES)
         ),
     }
@@ -213,7 +214,10 @@ def async_register_services(hass: HomeAssistant, manager: AlarmManager) -> None:
         }
 
     async def dismiss(call: ServiceCall) -> ServiceResponse:
-        sessions = await manager.async_dismiss(call.data.get(ATTR_TARGET))
+        try:
+            sessions = await manager.async_dismiss(call.data.get(ATTR_TARGET))
+        except LocalizedError as err:  # its satellite cannot be reached
+            raise _wrap(err) from err
         return {"dismissed": [s.to_dict() for s in sessions]}
 
     async def snooze(call: ServiceCall) -> ServiceResponse:
@@ -227,7 +231,7 @@ def async_register_services(hass: HomeAssistant, manager: AlarmManager) -> None:
             raise _error("err_nothing_ringing")
         try:
             created = [await manager.async_snooze(s, call.data[ATTR_MINUTES]) for s in sessions]
-        except AlarmError as err:
+        except LocalizedError as err:  # AlarmError, or its satellite cannot be reached
             raise _wrap(err) from err
         return {"alarms": [a.public_dict() for a in created]}
 

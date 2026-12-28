@@ -854,3 +854,22 @@ async def test_test_ring_and_options(
     session.dismiss()
     blocking_announce.release.set()
     await session.wait_finished()
+
+
+async def test_skip_of_the_next_one_does_not_ring_the_one_skipped_before(
+    hass: HomeAssistant, local_tz, freezer, satellites, manager, blocking_announce
+) -> None:
+    freezer.move_to(START)
+    alarm = await manager.async_add_alarm(
+        manager.build_alarm(
+            target=satellites["kitchen"]["satellite"], at=time(10, 5), weekdays=list(range(7))
+        )
+    )
+    today = START.replace(minute=5)
+    await manager.async_skip_next(alarm.id)
+    await _advance(hass, freezer, START.replace(minute=8))  # within the missed grace
+    _, skipped = await manager.async_skip_next(alarm.id)
+    assert skipped == today + timedelta(days=1)
+    await _advance(hass, freezer, START.replace(minute=9))
+    assert blocking_announce.calls == []
+    assert alarm.next_pending(dt_util.utcnow()) == today + timedelta(days=2)
