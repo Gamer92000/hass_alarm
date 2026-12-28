@@ -665,6 +665,11 @@ class AlarmManager:
             alarm.skipped_occurrence = None
         else:
             skipped = alarm.next_scheduled(after)
+            passed = alarm.skipped_occurrence
+            if passed is not None and alarm.pending_after() < passed <= now:
+                # Only one skip is kept: the one before is over, and must not ring within
+                # the grace now that it is forgotten.
+                alarm.last_fired = passed
             alarm.skipped_occurrence = skipped
         self._save()
         self._notify_alarms()
@@ -766,16 +771,36 @@ class AlarmManager:
 
     async def async_dismiss(
         self, entity_id: str | None = None, by: str = "user"
-    ) -> list[RingSession]:
+    ) -> list[RingSession | DeviceRingSession]:
         """Dismiss the session on one satellite, or all of them."""
         if entity_id:
             session = self.session_for_target(entity_id)
             sessions = [session] if session else []
         else:
             sessions = self.active_sessions()
-        for session in sessions:
-            session.dismiss(by=by)
+        await self.async_dismiss_sessions(sessions, by=by)
         return sessions
+
+    async def async_dismiss_sessions(
+        self, sessions: list[RingSession | DeviceRingSession], by: str = "user"
+    ) -> None:
+        """Dismiss sessions; raises when a satellite that rings itself cannot be told.
+
+        One that cannot be told does not keep the others ringing.
+        """
+        on_device: list[DeviceRingSession] = []
+        for session in sessions:
+            if isinstance(session, DeviceRingSession):
+                on_device.append(session)
+            else:
+                session.dismiss(by=by)
+        results = await asyncio.gather(
+            *(self.device.async_dismiss(session, by=by) for session in on_device),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def async_snooze(self, session: RingSession | DeviceRingSession, minutes: int) -> Alarm:
         """Dismiss a session and ring again in ``minutes`` minutes."""

@@ -214,7 +214,10 @@ def async_register_services(hass: HomeAssistant, manager: AlarmManager) -> None:
         }
 
     async def dismiss(call: ServiceCall) -> ServiceResponse:
-        sessions = await manager.async_dismiss(call.data.get(ATTR_TARGET))
+        try:
+            sessions = await manager.async_dismiss(call.data.get(ATTR_TARGET))
+        except LocalizedError as err:  # its satellite cannot be reached
+            raise _wrap(err) from err
         return {"dismissed": [s.to_dict() for s in sessions]}
 
     async def snooze(call: ServiceCall) -> ServiceResponse:

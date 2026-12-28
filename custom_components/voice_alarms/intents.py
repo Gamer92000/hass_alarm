@@ -1060,8 +1060,7 @@ class DismissIntent(_VoiceAlarmIntent):
             response.async_set_speech_slots({"snoozed": [a.id for a in created]})
             return
 
-        for session in sessions:
-            session.dismiss(by="user")
+        await self.manager.async_dismiss_sessions(sessions)
         response.async_set_speech(
             tr(
                 lang,

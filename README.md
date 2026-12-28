@@ -186,6 +186,9 @@ Limits:
   within 10 minutes, else it is reported missed.
 - The satellite rings by its own time zone; give it Home Assistant's (ESPHome:
   `time: platform: homeassistant`).
+- An offline satellite cannot be told anything: an alarm deleted, changed or moved to another
+  satellite meanwhile (or the option switched off) still rings on it as it was. Once it is back
+  it gets its new list, which also stops such a ring.
 - At most 32 alarms per satellite (and 8 KB); Home Assistant rings any further ones.
 
 The protocol between the integration and the satellite is in

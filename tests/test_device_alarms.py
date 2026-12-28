@@ -532,14 +532,12 @@ async def test_skip_next_sent_and_cleared_after_the_occurrence(
     await hass.async_block_till_done()
     assert device.entries()[alarm.id]["skip_next"] is True
 
-    # Past the occurrence: still true while the device may notice it late (10 minutes).
-    await _advance(hass, freezer, START.replace(minute=35))
+    # Past the occurrence: still true for a minute, as the device's clock may be behind.
+    await _advance(hass, freezer, START.replace(minute=30, second=40))
     assert device.entries()[alarm.id]["skip_next"] is True
     assert held.announced == []
-    await _advance(hass, freezer, START.replace(minute=40, second=30))
-    assert device.entries()[alarm.id]["skip_next"] is True
-    # Then false, so that the next skip arms again on the device.
-    await _advance(hass, freezer, START.replace(minute=42))
+    # Then false, so that the device cannot use it on tomorrow's.
+    await _advance(hass, freezer, START.replace(minute=31, second=11))
     assert device.entries()[alarm.id]["skip_next"] is False
     assert held.announced == []
 
@@ -553,10 +551,11 @@ async def test_skip_again_right_after_a_skipped_occurrence(
     )
     await manager.async_skip_next(alarm.id)
     await hass.async_block_till_done()
-    await _advance(hass, freezer, START.replace(minute=32))
+    await _advance(hass, freezer, START.replace(minute=30, second=40))
     count = len(device.syncs)
     await manager.async_skip_next(alarm.id)  # tomorrow's now
-    await hass.async_block_till_done()
+    await _advance(hass, freezer, START.replace(minute=31, second=10))
+    assert held.announced == []
     # The used skip is re-armed by a false first, then tomorrow's goes out.
     assert [s["alarms"][0]["skip_next"] for s in device.syncs[count:]] == [False, True]
 
@@ -705,6 +704,7 @@ async def test_held_after_a_restart_while_the_satellite_is_off(
                     "rev": rev,
                     "applied": rev,
                     "known": True,
+                    "clock_seen": START.replace(hour=9, minute=30).isoformat(),
                     "carried": {
                         alarm.id: [
                             rev,
@@ -750,7 +750,7 @@ async def test_held_after_a_restart_while_the_satellite_is_off(
     assert hass.states.get(RINGING).state == "off"
 
 
-async def test_failed_sync_is_not_repeated_at_every_check(
+async def test_failed_sync_is_repeated_at_growing_intervals(
     hass: HomeAssistant, held, freezer
 ) -> None:
     manager = held.manager
@@ -765,9 +765,16 @@ async def test_failed_sync_is_not_repeated_at_every_check(
     await hass.async_block_till_done()
     assert len(attempts) == 1
     assert not manager.device.holds(alarm)
-    for minute in (1, 2, 3):
-        await _advance(hass, freezer, START.replace(minute=minute))
-    assert len(attempts) == 1
+    # Checked every 30 seconds, tried after 30 s, 1 min, 2 min, 5 min, ...
+    tried = []
+    for half_minutes in range(1, 60):
+        before = len(attempts)
+        await _advance(hass, freezer, START + timedelta(seconds=30 * half_minutes + 1))
+        if len(attempts) > before:
+            tried.append(half_minutes / 2)
+    assert tried == [0.5, 1.5, 3.5, 8.5, 23.5]
+    attempts.clear()
+    attempts.append(0)
     # A change of the list is tried again.
     await manager.async_update_alarm(alarm.id, time=time(7, 15))
     await hass.async_block_till_done()
@@ -900,12 +907,19 @@ async def test_rings_here_while_the_devices_clock_is_not_set(
     # Its clock is set within its 10 minutes: it must not ring them again.
     assert once.id not in device.entries()
     assert device.entries()[weekly.id]["skip_next"] is True
-    device.report(clock=True)
     await _advance(hass, freezer, START.replace(hour=11, minute=5))
     assert device.entries()[weekly.id]["skip_next"] is True
-    assert len(held.announced) == 1
-    await _advance(hass, freezer, START.replace(hour=11, minute=12))
+    # Then it has noticed today's: the skip must not be left for tomorrow's.
+    device.report(clock=True)
+    await hass.async_block_till_done()
     assert device.entries()[weekly.id]["skip_next"] is False
+    # Its clock lost once more: it noticed today's all the same.
+    device.report(clock=False)
+    await hass.async_block_till_done()
+    assert device.entries()[weekly.id]["skip_next"] is False
+    device.report(clock=True)
+    await hass.async_block_till_done()
+    assert len(held.announced) == 1
     assert manager.device.holds(weekly, START.replace(day=8, hour=11))
 
 
@@ -930,10 +944,21 @@ async def test_rescheduled_after_ringing_here_is_not_skipped(
 async def test_failed_dismiss_can_be_repeated(hass: HomeAssistant, held, freezer) -> None:
     await _ringing_on_device(hass, held, freezer)
     calls = _fail(hass, "voice_alarms_dismiss")
-    for count in (1, 2):
-        await held.manager.async_dismiss()
-        await hass.async_block_till_done()
-        assert len(calls) == count
+    from homeassistant.helpers import intent  # noqa: PLC0415
+
+    # Each way to stop it says that it still rings.
+    with pytest.raises(HomeAssistantError, match="still ringing"):
+        await hass.services.async_call(DOMAIN, "dismiss", {}, blocking=True, return_response=True)
+    with pytest.raises(HomeAssistantError, match="still ringing"):
+        await hass.services.async_call(
+            "button",
+            "press",
+            {"entity_id": "button.voice_alarms_voice_pe_kitchen_dismiss_alarm"},
+            blocking=True,
+        )
+    response = await intent.async_handle(hass, "test", "VoiceAlarmDismiss", {}, language="en")
+    assert "still ringing" in response.speech["plain"]["speech"]
+    assert len(calls) == 3
     assert hass.states.get(RINGING).state == "on"
     held.device.register()
     await held.manager.async_dismiss()
@@ -1068,3 +1093,205 @@ async def test_deleted_after_a_failed_sync_leaves_the_device(hass: HomeAssistant
     await manager.async_delete_alarm(alarm.id)
     await hass.async_block_till_done()
     assert device.last["alarms"] == []
+
+
+async def test_unreachable_satellite_does_not_keep_others_ringing(
+    hass: HomeAssistant, held, freezer, satellites
+) -> None:
+    await _ringing_on_device(hass, held, freezer)
+    manager = held.manager
+    bedroom = satellites["bedroom"]["satellite"]
+    await manager.async_ring(manager.target(bedroom), label="Test", duration=20, origin="test")
+    _fail(hass, "voice_alarms_dismiss")
+    with pytest.raises(HomeAssistantError, match="still ringing"):
+        await hass.services.async_call(DOMAIN, "dismiss", {}, blocking=True, return_response=True)
+    await hass.async_block_till_done()
+    assert manager.session_for_target(bedroom) is None
+    assert manager.session_for_target(held.kitchen) is not None
+
+
+async def test_failed_sync_is_made_up_for_while_connected(
+    hass: HomeAssistant, held, freezer
+) -> None:
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(
+        manager.build_alarm(target=held.kitchen, at=time(11, 0), weekdays=[0, 1])
+    )
+    await hass.async_block_till_done()
+    _fail(hass, "voice_alarms_sync")
+    await manager.async_skip_next(alarm.id)
+    await hass.async_block_till_done()
+    assert device.entries()[alarm.id]["skip_next"] is False
+    device.rev = device.last["revision"]
+    hass.services.async_register("esphome", f"{NODE}_voice_alarms_sync", device._sync)  # noqa: SLF001
+    count = len(device.syncs)
+    await _advance(hass, freezer, START + timedelta(seconds=31))
+    assert len(device.syncs) == count + 1
+    assert device.entries()[alarm.id]["skip_next"] is True
+    await _advance(hass, freezer, START + timedelta(minutes=5))
+    assert len(device.syncs) == count + 1
+
+
+async def test_failed_emptying_is_made_up_for_while_connected(
+    hass: HomeAssistant, held, freezer
+) -> None:
+    manager, device = held.manager, held.device
+    await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(12, 0)))
+    await hass.async_block_till_done()
+    calls = _fail(hass, "voice_alarms_sync")
+    hass.config_entries.async_update_entry(held.entry, options={CONF_DEVICE_ALARMS: False})
+    calls.clear()
+    assert await hass.config_entries.async_reload(held.entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(calls) == 1
+    # Not by registering the action again, which is noticed by itself.
+    fixed = hass.services._services["esphome"][f"{NODE}_voice_alarms_sync"]  # noqa: SLF001
+    fixed.job = type(fixed.job)(device._sync)  # noqa: SLF001
+    await _advance(hass, freezer, START + timedelta(seconds=31))
+    assert device.last["alarms"] == []
+    count = len(device.syncs)
+    await _advance(hass, freezer, START + timedelta(minutes=5))
+    assert len(device.syncs) == count
+
+
+@pytest.mark.parametrize("rung_here", [True, False])
+async def test_next_skip_waits_while_the_device_may_use_it_up(
+    hass: HomeAssistant, held, freezer, rung_here
+) -> None:
+    """Today's occurrence is not to ring on the device either; it knows one skip only."""
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(
+        manager.build_alarm(target=held.kitchen, at=time(11, 0), weekdays=[0, 1])
+    )
+    if not rung_here:
+        await manager.async_skip_next(alarm.id)
+    await hass.async_block_till_done()
+    device.report(clock=False)
+    await _advance(hass, freezer, START.replace(hour=11, second=1))
+    await _rings_here(hass, held, int(rung_here))
+    await _advance(hass, freezer, START.replace(hour=11, minute=2))
+    assert device.entries()[alarm.id]["skip_next"] is True
+    count = len(device.syncs)
+    await manager.async_skip_next(alarm.id)  # tomorrow's
+    await hass.async_block_till_done()
+    assert all(s["alarms"][0]["skip_next"] for s in device.syncs[count:])
+    # Today's is too old to ring now, but the device would still use the skip on it.
+    await _advance(hass, freezer, START.replace(hour=11, minute=12))
+    assert device.entries()[alarm.id]["skip_next"] is False
+    device.report(clock=True)
+    await hass.async_block_till_done()
+    assert device.entries()[alarm.id]["skip_next"] is True
+    assert alarm.skipped_occurrence == START.replace(day=8, hour=11)
+
+
+async def test_alarm_moved_while_its_satellite_is_offline_stops_when_it_is_back(
+    hass: HomeAssistant, held, freezer, satellites
+) -> None:
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(11, 0)))
+    await hass.async_block_till_done()
+    hass.states.async_set(SENSOR, "unavailable")
+    await hass.async_block_till_done()
+    await manager.async_update_alarm(alarm.id, target=satellites["bedroom"]["satellite"])
+    await _advance(hass, freezer, START.replace(hour=11, second=1))
+    device.report(ringing=alarm.id)
+    await hass.async_block_till_done()
+    assert device.last["alarms"] == []  # which stops the ring (device-alarms.md 2.3)
+    await manager.async_dismiss()
+    await hass.async_block_till_done()
+
+
+async def _power_cut(hass: HomeAssistant, held, freezer, satellites) -> None:
+    """The satellite is off from 10:55 on, over an alarm at 11:00."""
+    await _advance(hass, freezer, START.replace(minute=55))
+    for entity_id in (SENSOR, held.kitchen, satellites["kitchen"]["media_player"]):
+        hass.states.async_set(entity_id, "unavailable")
+    await _advance(hass, freezer, START.replace(hour=11, second=1))
+
+
+async def test_skip_made_during_a_power_cut_is_not_used_on_the_alarm_before(
+    hass: HomeAssistant, held, freezer, satellites
+) -> None:
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(
+        manager.build_alarm(target=held.kitchen, at=time(11, 0), weekdays=[0, 1])
+    )
+    await _power_cut(hass, held, freezer, satellites)
+    await manager.async_skip_next(alarm.id)
+    assert alarm.skipped_occurrence == START.replace(day=8, hour=11)
+    await _advance(hass, freezer, START.replace(hour=11, minute=3))
+    count = len(device.syncs)
+    device.report(clock=False)
+    await hass.async_block_till_done()
+    # It is still to ring today's once it knows the time.
+    assert [s["alarms"][0]["skip_next"] for s in device.syncs[count:]] == [False]
+    device.report(clock=True)
+    await hass.async_block_till_done()
+    assert device.entries()[alarm.id]["skip_next"] is True
+
+
+async def test_skip_the_device_never_knew_of_is_not_sent_after_its_time(
+    hass: HomeAssistant, held, freezer
+) -> None:
+    """The device rang it: sent now, the skip would be used on tomorrow's."""
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(
+        manager.build_alarm(target=held.kitchen, at=time(11, 0), weekdays=[0, 1])
+    )
+    await hass.async_block_till_done()
+    hass.states.async_set(SENSOR, "unavailable")
+    await _advance(hass, freezer, START.replace(minute=58))
+    await manager.async_skip_next(alarm.id)
+    await _advance(hass, freezer, START.replace(hour=11, minute=6))
+    count = len(device.syncs)
+    device.report()
+    await hass.async_block_till_done()
+    assert [s["alarms"][0]["skip_next"] for s in device.syncs[count:]] == [False]
+
+
+async def test_once_alarm_is_kept_while_the_device_is_about_to_ring_it_late(
+    hass: HomeAssistant, held, freezer, satellites
+) -> None:
+    manager, device = held.manager, held.device
+    alarm = await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(11, 0)))
+    await _power_cut(hass, held, freezer, satellites)
+    await _advance(hass, freezer, START.replace(hour=11, minute=3))
+    device.report(clock=False)
+    device.report(clock=True)  # known a moment before it rings
+    await hass.async_block_till_done()
+    assert alarm.id in device.entries()
+    # It never rang after all.
+    await _advance(hass, freezer, START.replace(hour=11, minute=4, second=1))
+    assert alarm.id not in manager.alarms
+
+
+async def test_alarm_the_device_got_without_a_clock_is_not_held_while_offline(
+    hass: HomeAssistant, held, freezer, satellites
+) -> None:
+    """It counts such an alarm only from when its clock is set."""
+    manager, device = held.manager, held.device
+    device.report(clock=False)
+    await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(11, 0)))
+    await _power_cut(hass, held, freezer, satellites)
+    assert held.announced == []
+    await _advance(hass, freezer, START.replace(hour=11, minute=2))
+    hass.states.async_set(held.kitchen, "idle")
+    await hass.async_block_till_done()
+    await _rings_here(hass, held)
+
+
+async def test_option_off_sends_a_lost_emptying_again(hass: HomeAssistant, held) -> None:
+    manager, device = held.manager, held.device
+    await manager.async_add_alarm(manager.build_alarm(target=held.kitchen, at=time(12, 0)))
+    await hass.async_block_till_done()
+    device.apply = False  # the call succeeds, but the connection is lost
+    hass.config_entries.async_update_entry(held.entry, options={CONF_DEVICE_ALARMS: False})
+    assert await hass.config_entries.async_reload(held.entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(SENSOR, "unavailable")
+    await hass.async_block_till_done()
+    count = len(device.syncs)
+    device.apply = True
+    device.report()
+    await hass.async_block_till_done()
+    assert [s["alarms"] for s in device.syncs[count:]] == [[]]

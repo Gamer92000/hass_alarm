@@ -83,16 +83,22 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 # Revisions are seconds since this moment: a signed 32-bit integer on the device, and
 # a time, so that they keep increasing over a reinstall of the integration.
 REVISION_EPOCH = datetime(2026, 1, 1, tzinfo=dt_util.UTC)
-# The device still rings an occurrence it notices up to 10 minutes late (its clock set
-# late after a power cut). A skip_next cleared before that could make the skipped
-# occurrence ring, so it is cleared a minute after.
+# The device rings an occurrence it notices up to 10 minutes late (its clock set late after
+# a power cut). One that is not to ring there is skipped for that long, and a minute.
 SKIP_SETTLE = timedelta(minutes=11)
+# How far the device's clock may be off Home Assistant's.
+CLOCK_SKEW = timedelta(minutes=1)
+# How long Home Assistant may take to notice that a device is gone.
+GONE_UNNOTICED = timedelta(minutes=2)
 # A once alarm the device holds stays in the list until its ring is over; the device
 # needs a moment after its time to report it ringing.
 RING_START_SLACK = timedelta(seconds=60)
 # A once alarm whose end never got reported (the satellite never came back) goes after this.
 AWAIT_END_MAX = timedelta(days=1)
 CHECK_INTERVAL = timedelta(seconds=30)
+# After a sync that failed on a connected device: the pauses before the next tries of the
+# same list (the last one repeats).
+RETRY_DELAYS = tuple(timedelta(seconds=s) for s in (30, 60, 120, 300, 900, 3600))
 MAX_GONE = 32
 
 
@@ -155,6 +161,15 @@ class HoldingDevice:
 
 
 @dataclass(frozen=True, slots=True)
+class _Failed:
+    """A list whose sync failed."""
+
+    key: str  # _sent_key of the list
+    tries: int
+    retry_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class _Carried:
     """When and with which schedule an alarm was sent to a device."""
 
@@ -170,6 +185,8 @@ class _DeviceRecord:
     rev: int = 0  # the last revision sent
     applied: int | None = None  # the last revision the device reported applied
     known: bool = False  # it showed a version 1 report once
+    # When its clock was last known to be set: it has noticed every occurrence until then.
+    clock_seen: datetime | None = None
     # Per alarm: how the device was last sent it.
     carried: dict[str, _Carried] = field(default_factory=dict)
     # Per alarm: the occurrence a skip_next: true that was sent stood for.
@@ -180,6 +197,7 @@ class _DeviceRecord:
             "rev": self.rev,
             "applied": self.applied,
             "known": self.known,
+            "clock_seen": self.clock_seen.isoformat() if self.clock_seen else None,
             "carried": {
                 key: [value.rev, value.schedule, value.at.isoformat()]
                 for key, value in self.carried.items()
@@ -197,6 +215,7 @@ class _DeviceRecord:
             rev=int(data.get("rev") or 0),
             applied=data.get("applied"),
             known=bool(data.get("known")),
+            clock_seen=dt_util.parse_datetime(data.get("clock_seen") or ""),
             carried={
                 key: _Carried(
                     int(value[0]),
@@ -263,12 +282,6 @@ class DeviceRingSession:
             self.alarms.append(alarm)
             self.label = " & ".join(a.label for a in self.alarms)
 
-    def dismiss(self, by: str = "user") -> None:
-        """Dismiss the ring on the device."""
-        if self.dismissed or not self.active:
-            return
-        self._devices.dismiss_later(self, by)
-
     async def wait_finished(self, timeout: float | None = None) -> None:
         """Nothing runs here: the device rings."""
 
@@ -303,10 +316,12 @@ class DeviceAlarms:
         self._awaiting: dict[str, datetime] = {}
         self._devices: dict[str, HoldingDevice] = {}  # by satellite entity id
         self._reports: dict[str, DeviceReport | None] = {}  # by device id
+        # By device id: since when it reports, without a break, that its clock is set.
+        self._clock_since: dict[str, datetime] = {}
         self._sent: dict[str, str] = {}  # by device id: the list last applied by a sync
-        # By device id: the list whose sync did not go out. Sent again when it changes or
-        # the device reconnects, not at every check (a call to a device that is off fails).
-        self._failed: dict[str, str] = {}
+        # By device id: the list whose sync failed. Sent again when it changes, when the
+        # device reconnects, and at growing intervals while it stays connected.
+        self._failed: dict[str, _Failed] = {}
         self._errors: dict[str, str | None] = {}
         self._sessions: dict[str, DeviceRingSession] = {}  # by satellite entity id
         # Occurrences Home Assistant rang because the device's clock was not set: id -> time.
@@ -537,6 +552,8 @@ class DeviceAlarms:
             or carried.schedule != _schedule(self._entry(alarm, False))
         ):
             return False  # not taken, or changed since (offline, or the sync failed)
+        if report is None and (record.clock_seen is None or record.clock_seen < carried.at):
+            return False  # it had no clock yet when last seen: it only rings later ones
         if occurrence is None:
             return True
         if occurrence < carried.at:
@@ -620,7 +637,9 @@ class DeviceAlarms:
             report = self._reports.get(device.device_id) if device else None
             if report is None or not report.clock or report.ringing == alarm_id:
                 continue
-            if now < occurrence + RING_START_SLACK:
+            # From when it knew the time: back after a power cut, it may be about to ring.
+            since = self._clock_since.get(device.device_id, now) if device else now
+            if now < max(occurrence, since) + RING_START_SLACK:
                 continue
             if report.next is not None and (
                 now - RING_START_SLACK
@@ -663,14 +682,29 @@ class DeviceAlarms:
         elif report.rev > record.rev:
             # Synced by someone else (a reinstall of the integration): ours goes above it.
             self.schedule_sync(force={device.device_id})
+        elif report.clock != was.clock:
+            self.schedule_sync()  # which skip it needs depends on it
         self._update_session(device, report)
         self._check_awaiting()
 
     @callback
     def _take_report(self, device: HoldingDevice, state: Any) -> DeviceReport | None:
         """Remember the sensor's report; it decides what the device holds."""
+        now = dt_util.utcnow()
+        was = self._reports.get(device.device_id)
         report = DeviceReport.parse(state.state if state is not None else None)
         self._reports[device.device_id] = report
+        if report is not None and report.clock:
+            if was is None or not was.clock:
+                self._clock_since[device.device_id] = now
+                self._records.setdefault(device.device_id, _DeviceRecord()).clock_seen = now
+                self._save()
+        elif was is not None and was.clock:
+            self._clock_since.pop(device.device_id, None)
+            record = self._records.setdefault(device.device_id, _DeviceRecord())
+            until = now if report is not None else now - GONE_UNNOTICED
+            record.clock_seen = max(record.clock_seen or until, until)
+            self._save()
         if report is None:
             return None
         record = self._records.setdefault(device.device_id, _DeviceRecord())
@@ -765,8 +799,12 @@ class DeviceAlarms:
     @callback
     def _tick(self, _now: datetime) -> None:
         self._check_awaiting()
-        # A skip whose occurrence has settled goes out as skip_next: false (and so on).
-        self.schedule_sync()
+        if self.enabled:
+            # A skip whose occurrence has settled goes out as skip_next: false (and so on),
+            # and a failed sync is tried again when it is time.
+            self.schedule_sync()
+        elif any(dt_util.utcnow() >= failed.retry_at for failed in self._failed.values()):
+            self._refresh()  # a list that could not be emptied
 
     # ---------------------------------------------------------- sessions
 
@@ -779,14 +817,9 @@ class DeviceAlarms:
         """Rings on satellites."""
         return [s for s in self._sessions.values() if s.active]
 
-    @callback
-    def dismiss_later(self, session: DeviceRingSession, by: str) -> None:
-        """Dismiss the ring on the session's device in the background."""
-        self.hass.async_create_task(self._stop_ring(session, SERVICE_DISMISS, by))
-
     async def async_dismiss(self, session: DeviceRingSession, by: str) -> None:
         """Dismiss the ring on the device; raises when the device cannot be told."""
-        if not await self._stop_ring(session, SERVICE_DISMISS, by):
+        if not await self._stop_ring(session, SERVICE_DISMISS, by) and session.active:
             raise LocalizedError("err_satellite_unreachable", name=session.target.display)
 
     async def _stop_ring(self, session: DeviceRingSession, service: str, by: str) -> bool:
@@ -873,9 +906,10 @@ class DeviceAlarms:
         now = dt_util.utcnow()
         entries, skips = self._entries(device.target, record, now)
         key = _sent_key(entries, skips)
-        if not force and key in (
-            self._sent.get(device.device_id),
-            self._failed.get(device.device_id),
+        failed = self._failed.get(device.device_id)
+        if not force and (
+            key == self._sent.get(device.device_id)
+            or (failed is not None and failed.key == key and now < failed.retry_at)
         ):
             return
         # A skip used up on the device is armed again only by a false (device-alarms.md
@@ -890,8 +924,7 @@ class DeviceAlarms:
                 {**entry, "skip_next": False} if entry["id"] in rearm else entry
                 for entry in entries
             ]
-            if not await self._send(device, record, first, {}):
-                self._failed[device.device_id] = key
+            if not await self._send(device, record, first, {}, key):
                 return
         await self._send(device, record, entries, skips)
 
@@ -901,7 +934,9 @@ class DeviceAlarms:
         record: _DeviceRecord,
         entries: list[dict[str, Any]],
         skips: dict[str, datetime],
+        wanted: str | None = None,
     ) -> bool:
+        """Send one list. ``wanted``: the key of the list to get to, if not this one."""
         now = dt_util.utcnow()
         seconds = int((now - REVISION_EPOCH).total_seconds())
         revision = max(record.rev + 1, seconds, (record.applied or 0) + 1)
@@ -909,6 +944,9 @@ class DeviceAlarms:
             {"v": PROTOCOL_VERSION, "alarms": entries}, separators=(",", ":"), ensure_ascii=False
         )
         record.rev = revision
+        report = self._reports.get(device.device_id)
+        if report is not None and report.clock:
+            record.clock_seen = now
         # Remembered before the call: one that fails may still have reached the device, and
         # what the device then holds is told by the revision it reports.
         carried: dict[str, _Carried] = {}
@@ -942,7 +980,11 @@ class DeviceAlarms:
             "Sending %s alarm(s) to %s, revision %s", len(entries), device.target, revision
         )
         if not await self._call(device, SERVICE_SYNC, revision=revision, alarms=payload):
-            self._failed[device.device_id] = _sent_key(entries, skips)
+            key = wanted or _sent_key(entries, skips)
+            failed = self._failed.get(device.device_id)
+            tries = failed.tries + 1 if failed is not None and failed.key == key else 1
+            delay = RETRY_DELAYS[min(tries, len(RETRY_DELAYS)) - 1]
+            self._failed[device.device_id] = _Failed(key, tries, dt_util.utcnow() + delay)
             # Which list the device has is not known: going back to the one before is sent.
             self._sent.pop(device.device_id, None)
             return False
@@ -964,12 +1006,20 @@ class DeviceAlarms:
         ]
         # A once alarm that is ringing must stay, or the list would stop it.
         alarms.sort(key=lambda alarm: not self.awaiting(alarm.id))
+        device = self._devices.get(entity_id)
+        report = self._reports.get(device.device_id) if device else None
         entries: list[dict[str, Any]] = []
         skips: dict[str, datetime] = {}
         size = len(_dump({"v": PROTOCOL_VERSION, "alarms": []}))
         left_out = 0
         for alarm in alarms:
-            skip = self._skip(alarm, record, now, self._rung_here.get(alarm.id))
+            skip = self._skip(
+                alarm,
+                record,
+                now,
+                rung_here=self._rung_here.get(alarm.id),
+                clock=report is None or report.clock,
+            )
             entry = self._entry(alarm, skip is not None)
             grown = len(_dump(entry).encode()) + (1 if entries else 0)
             if len(entries) >= MAX_ALARMS or size + grown > MAX_LIST_BYTES:
@@ -991,30 +1041,40 @@ class DeviceAlarms:
 
     @staticmethod
     def _skip(
-        alarm: Alarm, record: _DeviceRecord, now: datetime, rung_here: datetime | None
+        alarm: Alarm,
+        record: _DeviceRecord,
+        now: datetime,
+        *,
+        rung_here: datetime | None,
+        clock: bool,
     ) -> datetime | None:
-        """The occurrence the device should still skip, if any (device-alarms.md 2.5).
+        """The occurrence the device should skip, if any (device-alarms.md 2.5).
 
-        A skip stays true until SKIP_SETTLE after its occurrence, also after Home
-        Assistant forgot it: the device may only notice the occurrence late.
+        The device uses a skip on the first occurrence it has not noticed yet: the next
+        one while its clock is set, else maybe one that passed since it last was. So a
+        skip is only sent while it is for that one; any other waits.
         """
         if not alarm.is_recurring:
             return None
-        if alarm.skipped_occurrence is not None and alarm.skipped_occurrence > now - SKIP_SETTLE:
-            return alarm.skipped_occurrence
-        if (
-            rung_here is not None
-            and rung_here > now - SKIP_SETTLE
-            and alarm.last_fired == rung_here  # not rescheduled since
+        seen = now if clock else record.clock_seen or now - SKIP_SETTLE
+        first = alarm.next_scheduled(seen - CLOCK_SKEW)
+        if first is not None and first <= now - SKIP_SETTLE:
+            # Too old to ring there, but if the device did not notice it either, a skip of
+            # an occurrence ahead would be used on it. One that passed since may need it.
+            first = alarm.next_scheduled(now - SKIP_SETTLE)
+            if first is not None and first > now:
+                return None
+        if first is None:
+            return None
+        if first == alarm.skipped_occurrence:
+            return first
+        if first <= now and (
+            # Home Assistant rang it (and it was not rescheduled since) ...
+            first == rung_here == alarm.last_fired
+            # ... or forgot the skip as the occurrence passed.
+            or first == record.skips.get(alarm.id)
         ):
-            return rung_here
-        sent = record.skips.get(alarm.id)
-        if (
-            sent is not None
-            and now - SKIP_SETTLE < sent <= now
-            and alarm.next_scheduled(sent - timedelta(microseconds=1)) == sent
-        ):
-            return sent
+            return first
         return None
 
     def _entry(self, alarm: Alarm, skip_next: bool) -> dict[str, Any]:
@@ -1048,11 +1108,14 @@ class DeviceAlarms:
         """
         for device in devices:
             record = self._records.get(device.device_id)
-            if record is None or not record.carried or device.device_id in self._clearing:
+            if record is None or device.device_id in self._clearing:
                 continue
             state = self.hass.states.get(device.sensor)
-            if DeviceReport.parse(state.state if state else None) is None:
+            report = DeviceReport.parse(state.state if state else None)
+            if report is None:
                 continue  # not connected: when its sensor reports again
+            if not record.carried and report.rev >= record.rev:
+                continue  # emptied (a call that did not fail may still have been lost)
             self._clearing.add(device.device_id)
             self.hass.async_create_task(self._clear(device, record))
 

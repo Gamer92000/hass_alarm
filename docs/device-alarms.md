@@ -167,11 +167,20 @@ a sync with `skip_next` `false` (or a changed `time`, `days` or `date`). Home As
 therefore send `skip_next: false` once the skipped occurrence has passed, and before it asks
 for the next skip. A skipped occurrence sends no event.
 
-**What Voice Alarms does.** It sends `true` while the alarm's skipped occurrence is ahead, and
-for 11 minutes after it (also for an occurrence Home Assistant rang because the device's clock
-was not set, see 5): a device that notices the occurrence late (its clock set within the 10
-minutes of 3.1) must still find the skip. Then it sends `false`. A new skip asked within those
-11 minutes goes out as a sync with `false` followed by one with `true`.
+The device uses the skip on the first occurrence it has not noticed yet. While its clock is set
+that is the next one; without a clock it may be one that has passed, which it will only notice
+(and ring, within the 10 minutes of 3.1, or report missed) once its clock is set.
+
+**What Voice Alarms does.** It remembers until when the device's clock was known to be set, takes
+the alarm's first occurrence after that, and sends `true` only if that occurrence is not to ring:
+because it was skipped, or because Home Assistant rang it while the device's clock was not set
+(see 5). If that
+occurrence is more than 11 minutes old, the last one within them counts, as only that one could
+still ring. Otherwise it sends `false`, and a skip of a later occurrence waits until the device's
+clock is set. So with the clock set, `true` is sent from the request until a minute after the
+skipped occurrence (the clocks may differ); without a clock, until 11 minutes after it. When the
+sensor's `clock` changes, the list is checked again at once. A skip that follows another one goes
+out as a sync with `false` followed by one with `true`.
 
 ## 3. Ringing
 
@@ -241,7 +250,8 @@ stop* does not apply to alarms a satellite rings itself.
    current `time`, `days`, `date` and `enabled`, when it was sent, and the last revision the
    device reported. An alarm changed since (the device offline, or the call failed) is not held,
    nor is an occurrence from before the device got the alarm, nor one whose skip was undone
-   without the device knowing. A held alarm is not announced, not
+   without the device knowing, nor any alarm of an unreachable device whose clock has not been
+   set since it got the alarm. A held alarm is not announced, not
    waited for while the satellite is offline, and not reported as missed by Home Assistant: the
    device rings it, or reports it missed.
 2. **Revisions** MUST increase with every change of the list and survive a restart of Home
@@ -258,14 +268,15 @@ stop* does not apply to alarms a satellite rings itself.
    A refusal is logged and not retried until something changes, so that a list the device
    refuses is not sent over and over; the device's alarms are then rung by Home Assistant. A
    sync whose call failed is tried again when the list changes or the device reconnects, and
-   nothing is sent to a device whose sensor is unavailable (it gets its list when it is back).
+   while the device stays connected after 30 seconds, then at growing intervals up to an hour.
+   Nothing is sent to a device whose sensor is unavailable (it gets its list when it is back).
 4. **Once alarms**: send `date`. A once alarm that rang is inert on the device (2.4), so it may
    stay in the list. Remove it only once its ring is over: after the device reported it
    `dismissed` (any reason) or `missed`, or when the sensor's `ringing` no longer names it and
    `next` is not its snooze. Removing it while it rings or is snoozed stops it (2.3).
    *Voice Alarms* removes a one-time alarm when it rings, as usual, except for one a satellite
    rang itself: that one stays until the device's event, or until the sensor (with the clock
-   set, at least a minute after the alarm's time) names no ring of it and shows no next ring
+   set for at least a minute, and a minute after the alarm's time) names no ring of it and shows no next ring
    within the snooze length; after a day without either it goes anyway.
 5. **skip_next**: see 2.5.
 6. **Time zone**: the device rings by its own clock and zone. Home Assistant SHOULD give the
