@@ -1,11 +1,18 @@
-"""LLM tools platform: exposes the Voice Alarms intents to the Assist API."""
+"""LLM tools platform: exposes the Voice Alarms intents to the Assist and LLM APIs."""
 
 from __future__ import annotations
 
 from homeassistant.components.llm import LLMTools
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import intent
-from homeassistant.helpers.llm import LLM_API_ASSIST, IntentTool, LLMContext, Tool
+from homeassistant.helpers.llm import (
+    LLM_API_ASSIST,
+    IntentTool,
+    LLMContext,
+    Tool,
+    API,
+    APIInstance,
+)
 
 from . import DATA_MANAGER
 from .const import DOMAIN, INTENT_TYPES
@@ -77,3 +84,14 @@ def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -
             "alarm should ring on (or pass target) if the tool asks for one."
         )
     return LLMTools(tools=tools, prompt=prompt)
+
+
+class VoiceAlarmsAPI(API):
+    async def async_get_api_instance(self, llm_context):
+        found = async_get_tools(self.hass, llm_context, LLM_API_ASSIST)
+        return APIInstance(
+            api=self,
+            api_prompt=found.prompt if found else "",
+            llm_context=llm_context,
+            tools=found.tools if found else [],
+        )

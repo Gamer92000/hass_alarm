@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_CORE_CONFIG_UPDATE
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
+from homeassistant.helpers.llm import async_register_api
 
 from .audio import build_default_loop, default_sound_wav
 from .const import DOMAIN, PANEL_STATIC_URL, PANEL_URL_PATH, PLATFORMS
@@ -103,6 +104,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: VoiceAlarmsConfigEntry) 
         module_url=f"{PANEL_STATIC_URL}/panel.js?v={digest}",
         require_admin=False,
         config={"domain": DOMAIN},
+    )
+
+    from .llm import VoiceAlarmsAPI
+    entry.async_on_unload(
+        async_register_api(
+            hass, VoiceAlarmsAPI(hass=hass, id="voice_alarms", name="Voice Alarms")
+        )
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
