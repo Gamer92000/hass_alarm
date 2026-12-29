@@ -30,6 +30,7 @@ from .const import (
     KIND_REMINDER,
     MAX_IN_MINUTES,
     RECENTLY_DISMISSED_SECONDS,
+    SNOOZE_AFTER_DEVICE_STOP_SECONDS,
     WEEKDAY_CODES,
 )
 from .i18n import LocalizedError, format_clock, normalize_language, tr
@@ -1037,18 +1038,20 @@ class DismissIntent(_VoiceAlarmIntent):
         if target_query:
             target = self._resolve_target(intent_obj, target_query)
             session = self.manager.session_for_target(target.entity_id)
-            if session is None:
-                self._raise_if_just_stopped(lang, now, target.entity_id)
-                raise NothingRinging("err_nothing_ringing_on", target=target.display)
-            sessions = [session]
+            sessions = [session] if session else []
+            wanted: Target | None = target
         else:
-            current = self._current_target(intent_obj)
-            if current and (session := self.manager.session_for_target(current.entity_id)):
+            wanted = self._current_target(intent_obj)
+            if wanted and (session := self.manager.session_for_target(wanted.entity_id)):
                 sessions = [session]
             else:
                 sessions = self.manager.active_sessions()
+        if not sessions and snooze:
+            sessions = self._stopped_on_device(wanted)
         if not sessions:
-            self._raise_if_just_stopped(lang, now)
+            self._raise_if_just_stopped(lang, now, target.entity_id if target_query else None)
+            if target_query:
+                raise NothingRinging("err_nothing_ringing_on", target=target.display)
             raise NothingRinging("err_nothing_ringing")
 
         if snooze:
@@ -1083,6 +1086,21 @@ class DismissIntent(_VoiceAlarmIntent):
             )
         )
         response.async_set_speech_slots({"stopped": [s.target.entity_id for s in sessions]})
+
+    def _stopped_on_device(self, target: Target | None) -> list[RingSession]:
+        """The ring that the wake word of this very request stopped on the device.
+
+        "<wake word>, snooze" first stops the ring on the satellite, which dismisses it
+        unless the device stop pause is set; the snooze still means that ring.
+        """
+        recent = self.manager.recently_finished(timedelta(seconds=SNOOZE_AFTER_DEVICE_STOP_SECONDS))
+        stopped = [
+            session
+            for session in recent
+            if session.dismissed_by == "device"
+            and (target is None or session.target.entity_id == target.entity_id)
+        ]
+        return stopped[-1:]
 
 
 _ONCE_WORDS = (

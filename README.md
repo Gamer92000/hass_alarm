@@ -124,9 +124,11 @@ against the built-in ones, so such a sentence also keeps the phrase from startin
 On Home Assistant Voice PE the wake word, the built-in "stop" word and the button stop the
 announcement on the device itself. By default the integration treats that as dismissing
 the alarm. If you prefer "silence for a moment, then ring again unless dismissed", set
-*resume ringing after* in the options to a number of seconds. Playback that ends within
-1.5 s of the satellite fetching the sound counts as a playback error, not a stop, and the
-alarm rings again 5 s later. On a satellite that rings its alarms itself (below), the stop is
+*resume ringing after* in the options to a number of seconds. A snooze said with the wake
+word ("<wake word>, snooze 5 minutes") still snoozes the ring that the wake word itself
+stopped, if it comes within 30 s. Playback that ends within 1.5 s of the satellite
+fetching the sound counts as a playback error, not a stop, and the alarm rings again 5 s
+later. On a satellite that rings its alarms itself (below), the stop is
 the satellite's: a short press of Voice PE's button snoozes, a long press or the stop word
 dismisses.
 
